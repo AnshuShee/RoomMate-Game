@@ -1,0 +1,258 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Room 6 Brawl — Dormitory 2D Fighter</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div id="viewport">
+    <div id="game-container">
+      <canvas id="game-canvas" width="1280" height="720"></canvas>
+
+      <!-- IN-MATCH HUD -->
+      <div id="hud" class="hidden">
+        <div class="hud-top">
+          <!-- P1 Health & Pips -->
+          <div class="fighter-hud p1-hud">
+            <div class="hud-name-row">
+              <span id="p1-name" class="fighter-name">SOUVIK</span>
+              <span id="p1-hp-text" class="hp-text">100</span>
+            </div>
+            <div class="hp-bar-outer">
+              <div id="p1-hp-trail" class="hp-trail"></div>
+              <div id="p1-hp-fill" class="hp-fill p1-fill"></div>
+            </div>
+            <div class="hud-sub-row">
+              <div id="p1-pips" class="round-pips">
+                <span class="pip"></span>
+                <span class="pip"></span>
+              </div>
+              <span id="p1-passive-badge" class="passive-badge"></span>
+            </div>
+          </div>
+
+          <!-- Center Timer & Controls -->
+          <div class="hud-center">
+            <div id="ladder-badge" class="ladder-badge hidden">LADDER 1/5</div>
+            <div id="round-label" class="round-label">ROUND 1</div>
+            <div id="match-timer" class="timer-box">99</div>
+            <div class="hud-quick-btns">
+              <button id="btn-mute" class="icon-btn" title="Toggle Sound (M)" aria-label="Toggle Sound">🔊</button>
+              <button id="btn-pause" class="icon-btn" title="Pause (Esc / P)" aria-label="Pause">⏸</button>
+            </div>
+          </div>
+
+          <!-- P2 Health & Pips -->
+          <div class="fighter-hud p2-hud">
+            <div class="hud-name-row">
+              <span id="p2-hp-text" class="hp-text">100</span>
+              <span id="p2-name" class="fighter-name">ATUL</span>
+            </div>
+            <div class="hp-bar-outer">
+              <div id="p2-hp-trail" class="hp-trail"></div>
+              <div id="p2-hp-fill" class="hp-fill p2-fill"></div>
+            </div>
+            <div class="hud-sub-row">
+              <span id="p2-passive-badge" class="passive-badge"></span>
+              <div id="p2-pips" class="round-pips">
+                <span class="pip"></span>
+                <span class="pip"></span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Center Round / KO Banner -->
+        <div id="announcement-banner" class="announcement hidden">
+          <div id="announcement-main" class="announcement-main">ROUND 1</div>
+          <div id="announcement-sub" class="announcement-sub"></div>
+        </div>
+
+        <!-- Super Activation Cue Banner -->
+        <div id="super-cue" class="super-cue hidden">
+          <div id="super-cue-fighter" class="super-cue-fighter">SOUVIK BISWAS</div>
+          <div id="super-cue-title" class="super-cue-title">BLACK MAGIC CURSE!</div>
+        </div>
+
+        <!-- Bottom Super Meters -->
+        <div class="hud-bottom">
+          <div class="super-meter-wrap p1-super">
+            <div class="super-bar-outer">
+              <div id="p1-super-fill" class="super-fill"></div>
+              <span id="p1-super-label" class="super-label">SUPER 0%</span>
+            </div>
+          </div>
+          <div class="super-meter-wrap p2-super">
+            <div class="super-bar-outer">
+              <div id="p2-super-fill" class="super-fill"></div>
+              <span id="p2-super-label" class="super-label">SUPER 0%</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- TITLE / MODE SELECT SCREEN -->
+      <div id="screen-title" class="overlay">
+        <div class="title-card">
+          <div class="badge-top">DORM ROOM 6 • 6 ROOMMATES • 1 BATHROOM</div>
+          <h1 class="game-title">ROOM 6 <span>BRAWL</span></h1>
+          <p class="game-subtitle">Lightweight 2D Arcade Fighter — Best of 3 Rounds</p>
+
+          <div class="mode-buttons">
+            <button class="btn btn-primary" data-mode="ai-easy">
+              <span class="btn-title">P1 vs AI (Easy)</span>
+              <span class="btn-desc">Chill dorm warm-up</span>
+            </button>
+            <button class="btn btn-accent" data-mode="ai-normal">
+              <span class="btn-title">P1 vs AI (Normal)</span>
+              <span class="btn-desc">Smart blocks, spacing &amp; supers</span>
+            </button>
+            <button class="btn btn-secondary" data-mode="pvp">
+              <span class="btn-title">P1 vs P2 (Local)</span>
+              <span class="btn-desc">Same-keyboard 2-player showdown</span>
+            </button>
+            <button class="btn btn-ladder" data-mode="ladder">
+              <span class="btn-title">🏆 Hostel Ladder</span>
+              <span class="btn-desc">Beat all 5 roommates back-to-back</span>
+            </button>
+          </div>
+
+          <div class="controls-legend">
+            <div class="legend-col">
+              <strong>P1 Controls:</strong> <code>A</code>/<code>D</code> Move • <code>W</code> Jump • <code>S</code> Block • <code>F</code> Light • <code>G</code> Heavy • <code>H</code> Super
+            </div>
+            <div class="legend-col">
+              <strong>P2 Controls:</strong> <code>←</code>/<code>→</code> Move • <code>↑</code> Jump • <code>↓</code> Block • <code>J</code> Light • <code>K</code> Heavy • <code>L</code> Super
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- CHARACTER SELECT SCREEN -->
+      <div id="screen-select" class="overlay hidden">
+        <div class="select-panel">
+          <div class="select-header">
+            <button id="btn-select-back" class="btn-small">← Back</button>
+            <div class="select-title-wrap">
+              <h2>CHOOSE YOUR ROOMMATE</h2>
+              <span id="select-mode-label" class="mode-pill">P1 vs AI (Normal)</span>
+            </div>
+            <button id="btn-start-match" class="btn btn-accent btn-start">FIGHT! →</button>
+          </div>
+
+          <div class="select-slots">
+            <div id="slot-p1" class="fighter-slot active-slot">
+              <div class="slot-tag p1-tag">P1</div>
+              <div class="slot-info">
+                <div id="slot-p1-name" class="slot-name">Souvik Biswas</div>
+                <div id="slot-p1-moves" class="slot-moves"></div>
+              </div>
+            </div>
+            <div class="vs-badge">VS</div>
+            <div id="slot-p2" class="fighter-slot">
+              <div id="slot-p2-tag" class="slot-tag p2-tag">AI</div>
+              <div class="slot-info">
+                <div id="slot-p2-name" class="slot-name">Atul</div>
+                <div id="slot-p2-moves" class="slot-moves"></div>
+              </div>
+            </div>
+          </div>
+
+          <div id="roster-grid" class="roster-grid"></div>
+          <div id="leaderboard-bar" class="leaderboard-bar"></div>
+        </div>
+      </div>
+
+      <!-- 1-SECOND VS FLASH CARD OVERLAY -->
+      <div id="vs-card" class="vs-card hidden">
+        <div id="vs-p1" class="vs-side vs-p1">
+          <div id="vs-p1-icon" class="vs-icon"></div>
+          <div id="vs-p1-name" class="vs-name">SOUVIK BISWAS</div>
+          <div id="vs-p1-weapon" class="vs-weapon">Glowing Skull</div>
+        </div>
+        <div class="vs-center-bolt">VS</div>
+        <div id="vs-p2" class="vs-side vs-p2">
+          <div id="vs-p2-icon" class="vs-icon"></div>
+          <div id="vs-p2-name" class="vs-name">ATUL</div>
+          <div id="vs-p2-weapon" class="vs-weapon">Indian Bhala</div>
+        </div>
+      </div>
+
+      <!-- PAUSE MENU OVERLAY -->
+      <div id="screen-pause" class="overlay hidden">
+        <div class="modal-card">
+          <h2>GAME PAUSED</h2>
+          <div class="toggle-list">
+            <label class="toggle-row">
+              <span>Low Graphics Mode <small>(No shake, flash, fewer particles)</small></span>
+              <input type="checkbox" id="toggle-low-gfx" />
+            </label>
+            <label class="toggle-row">
+              <span>Mute Sound Effects</span>
+              <input type="checkbox" id="toggle-mute" />
+            </label>
+          </div>
+          <div class="modal-actions">
+            <button id="btn-resume" class="btn btn-primary">Resume</button>
+            <button id="btn-restart" class="btn btn-secondary">Restart Match</button>
+            <button id="btn-pause-select" class="btn btn-secondary">Character Select</button>
+            <button id="btn-pause-home" class="btn btn-ghost">Main Menu</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- VICTORY / MATCH OVER OVERLAY -->
+      <div id="screen-victory" class="overlay hidden">
+        <div class="modal-card victory-card">
+          <div id="victory-trophy" class="victory-trophy hidden">🏆 ROOM 6 CHAMPION!</div>
+          <div id="victory-ko-tag" class="victory-ko-tag">KNOCKED OUT!</div>
+          <canvas id="victory-canvas" width="140" height="140" class="victory-canvas"></canvas>
+          <h2 id="victory-winner">ARJUN WINS!</h2>
+          <p id="victory-banter" class="victory-banter">"No gloves needed."</p>
+          <p id="victory-score" class="victory-score">2 – 0</p>
+          <div class="modal-actions">
+            <button id="btn-ladder-next" class="btn btn-ladder hidden">Next Challenger →</button>
+            <button id="btn-rematch" class="btn btn-accent">Rematch</button>
+            <button id="btn-victory-select" class="btn btn-primary">Character Select</button>
+            <button id="btn-victory-home" class="btn btn-ghost">Main Menu</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- PORTRAIT ORIENTATION NUDGE (Mobile) -->
+      <div id="rotate-nudge" class="rotate-nudge">
+        <div class="rotate-nudge-box">
+          <span>📱 Rotate to landscape for the best 16:9 Room 6 view</span>
+          <button id="btn-dismiss-rotate" class="btn-small">OK</button>
+        </div>
+      </div>
+
+      <!-- TOUCH CONTROLS OVERLAY (Auto-shown on touch devices) -->
+      <div id="touch-controls" class="touch-controls hidden">
+        <div class="touch-dpad">
+          <button class="touch-btn dpad-up" data-action="jump" aria-label="Jump">▲</button>
+          <button class="touch-btn dpad-left" data-action="left" aria-label="Left">◀</button>
+          <button class="touch-btn dpad-right" data-action="right" aria-label="Right">▶</button>
+          <button class="touch-btn dpad-down" data-action="block" aria-label="Block">▼</button>
+        </div>
+        <div class="touch-actions">
+          <button class="touch-btn act-block" data-action="block">BLK</button>
+          <button class="touch-btn act-light" data-action="light">LGT</button>
+          <button class="touch-btn act-heavy" data-action="heavy">HVY</button>
+          <button class="touch-btn act-super" data-action="super">SUP</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Scripts loaded in dependency order (works on file:// and http://) -->
+  <script defer src="audio.js"></script>
+  <script defer src="controls.js"></script>
+  <script defer src="arena.js"></script>
+  <script defer src="fighters.js"></script>
+  <script defer src="ai.js"></script>
+  <script defer src="game.js"></script>
+</body>
+</html>
