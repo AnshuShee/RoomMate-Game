@@ -5,8 +5,9 @@ import { getFighterPortrait } from './PortraitGen';
 import { probeRealPortrait } from './AssetLoader';
 import { AudioSystem } from './AudioSystem';
 import { Particles3D } from './Particles3D';
+import { PhysicsWorld } from './PhysicsWorld';
 import { Arena3D } from './Arena3D';
-import { Fighter3D, type GameHooks, type Projectile3D } from './Fighter3D';
+import { Fighter3D, MAX_HP, type GameHooks, type Projectile3D } from './Fighter3D';
 import { InputManager } from './InputManager';
 import { AIController, type CpuDifficulty } from './AIController';
 import { OnlineManager, type NetPacket, type RemoteInputPacket } from './OnlineManager';
@@ -27,6 +28,7 @@ export class Game {
   private camera: THREE.PerspectiveCamera;
   private arena: Arena3D;
   private particles: Particles3D;
+  private physics: PhysicsWorld;
   private audio = new AudioSystem();
   private input: InputManager;
   private online = new OnlineManager();
@@ -60,7 +62,7 @@ export class Game {
   private round = 1;
   private p1Wins = 0;
   private p2Wins = 0;
-  private timer = 60;
+  private timer = 75;
   private phase: 'vs' | 'intro' | 'fight' | 'ko' = 'vs';
   private phaseTimer = 0;
   private lastKO = 'K.O.!';
@@ -78,6 +80,35 @@ export class Game {
   private winsByFighter: Record<string, number> = {};
   private lastTime = performance.now();
   private projVec = new THREE.Vector3();
+  private idleCamPos = new THREE.Vector3(0, 2.3, 8.2);
+  private cachedHooks!: GameHooks;
+  private hudRefs: {
+    p1HpFill: HTMLElement | null;
+    p2HpFill: HTMLElement | null;
+    p1SuperFill: HTMLElement | null;
+    p2SuperFill: HTMLElement | null;
+    p1Sub: HTMLElement | null;
+    p2Sub: HTMLElement | null;
+    touchSuper: Element | null;
+    timerBox: HTMLElement | null;
+    roundLabel: HTMLElement | null;
+    p1Pips: HTMLElement | null;
+    p2Pips: HTMLElement | null;
+  } | null = null;
+  private lastHud = {
+    p1HpPct: -1,
+    p2HpPct: -1,
+    p1HpText: -1,
+    p2HpText: -1,
+    s1: -1,
+    s2: -1,
+    secs: -1,
+    round: -1,
+    p1Wins: -1,
+    p2Wins: -1,
+    phase: '',
+    isPractice: false,
+  };
 
   constructor() {
     const canvas = document.getElementById('three-canvas') as HTMLCanvasElement;
@@ -96,7 +127,23 @@ export class Game {
 
     this.arena = new Arena3D(this.scene);
     this.particles = new Particles3D(this.scene);
+    this.physics = new PhysicsWorld(this.scene);
+    this.physics.init();
     this.input = new InputManager(this.audio);
+    this.cachedHooks = this.createHooks();
+    this.hudRefs = {
+      p1HpFill: document.getElementById('p1-hp-fill'),
+      p2HpFill: document.getElementById('p2-hp-fill'),
+      p1SuperFill: document.getElementById('p1-super-fill'),
+      p2SuperFill: document.getElementById('p2-super-fill'),
+      p1Sub: document.getElementById('p1-subtitle'),
+      p2Sub: document.getElementById('p2-subtitle'),
+      touchSuper: document.querySelector('.touch-btn.act-super'),
+      timerBox: document.getElementById('match-timer'),
+      roundLabel: document.getElementById('round-label'),
+      p1Pips: document.getElementById('p1-pips'),
+      p2Pips: document.getElementById('p2-pips'),
+    };
     this.winsByFighter = this.loadLeaderboard();
 
     this.applyGraphics('auto');
@@ -193,6 +240,11 @@ export class Game {
     } else if (pkt.kind === 'STATE' && this.online.role === 'guest' && this.p1 && this.p2) {
       this.p1.applyRemoteSnapshot(pkt.p1, 0.04);
       this.p2.applyRemoteSnapshot(pkt.p2, 0.04);
+      if (pkt.p1.state !== 'super' && pkt.p2.state !== 'super') {
+        this.p1.clearFreeze();
+        this.p2.clearFreeze();
+        this.arena.setSuperDim(false);
+      }
       this.timer = pkt.timer;
       this.round = pkt.round;
       this.phase = pkt.phase;
@@ -209,10 +261,14 @@ export class Game {
         }
       } else if (pkt.event === 'SHAKTI' && ev.playerNum && this.p1 && this.p2) {
         const f = ev.playerNum === 1 ? this.p1 : this.p2;
-        this.superCueTimer = 0.25;
-        document.getElementById('super-cue-fighter')!.textContent = f.cfg.name.toUpperCase();
-        document.getElementById('super-cue-title')!.textContent = `${f.cfg.superName.toUpperCase()}!`;
-        document.getElementById('super-cue')!.classList.remove('hidden');
+        this.playSuperCueFX(f);
+      } else if (pkt.event === 'SUPER_START' && ev.playerNum && this.p1 && this.p2) {
+        const attacker = ev.playerNum === 1 ? this.p1 : this.p2;
+        const defender = ev.playerNum === 1 ? this.p2 : this.p1;
+        defender.freezeForSuper(ev.freezeDuration || 1.0);
+        this.arena.setSuperDim(true);
+        this.audio.playSuperCue(attacker.id);
+        this.playSuperCueFX(attacker);
       } else if (pkt.event === 'KO' && this.p1 && this.p2) {
         const winner = ev.winnerNum === 1 ? this.p1 : this.p2;
         this.showBanner(winner.cfg.koBanner, `${winner.cfg.shortName} WINS THE ROUND!`);
@@ -293,6 +349,7 @@ export class Game {
     this.renderer.setPixelRatio(isLow ? 1.0 : Math.min(window.devicePixelRatio, 2));
     this.arena.setLowGraphics(isLow);
     this.particles.lowGraphics = isLow;
+    this.physics.setLowGraphics(isLow);
   }
 
   private buildRosterUI(): void {
@@ -649,10 +706,28 @@ export class Game {
 
     const p1Cfg = ROSTER[this.p1Pick];
     const p2Cfg = ROSTER[this.p2Pick];
+    const massMap: Record<string, number> = {
+      souvik: 68,
+      atul: 75,
+      arjun: 77,
+      saptak: 72,
+      anshu: 68,
+      rakshit: 74,
+    };
     this.p1 = new Fighter3D(this.scene, p1Cfg, 1, -2.6);
     this.p2 = new Fighter3D(this.scene, p2Cfg, 2, 2.6);
+    this.physics.setFighterMass(1, massMap[p1Cfg.id] ?? 72);
+    this.physics.setFighterMass(2, massMap[p2Cfg.id] ?? 72);
 
-    this.timer = 60;
+    this.timer = 75;
+    this.lastHud.p1HpPct = -1;
+    this.lastHud.p2HpPct = -1;
+    this.lastHud.s1 = -1;
+    this.lastHud.s2 = -1;
+    this.lastHud.secs = -1;
+    this.lastHud.round = -1;
+    this.lastHud.p1Wins = -1;
+    this.lastHud.p2Wins = -1;
     this.hitStopTimer = 0;
     this.superCueTimer = 0;
     this.p1ComboTimer = 0;
@@ -779,6 +854,7 @@ export class Game {
     return {
       audio: this.audio,
       particles: this.particles,
+      physics: this.physics,
       spawnProjectile: (p) => this.projectiles.push(p),
       triggerHitStop: (d) => {
         this.hitStopTimer = Math.max(this.hitStopTimer, d);
@@ -803,57 +879,16 @@ export class Game {
         this.activeTimelines.push(tl);
       },
       triggerSuperCue: (f) => {
+        this.playSuperCueFX(f);
+      },
+      onSuperStart: (attacker, freezeDur) => {
         if (this.mode === 'online' && this.online.role === 'host') {
-          this.online.send({ kind: 'EVENT', event: 'SHAKTI', payload: { playerNum: f.playerNum } });
+          this.online.send({
+            kind: 'EVENT',
+            event: 'SUPER_START',
+            payload: { playerNum: attacker.playerNum, attackerId: attacker.id, freezeDuration: freezeDur },
+          });
         }
-        this.superCueTimer = 0.25;
-        document.getElementById('super-cue-fighter')!.textContent = f.cfg.name.toUpperCase();
-        document.getElementById('super-cue-title')!.textContent = `${f.cfg.superName.toUpperCase()}!`;
-        const cueEl = document.getElementById('super-cue')!;
-        cueEl.classList.remove('hidden');
-
-        // GSAP SHAKTI cinematic timeline: banner slide + camera zoom + FOV punch + ease back
-        const tl = gsap.timeline({
-          onComplete: () => {
-            this.cameraCinematicActive = false;
-          },
-        });
-        tl.fromTo(
-          cueEl,
-          { xPercent: -25, opacity: 0 },
-          { xPercent: 0, opacity: 1, duration: 0.22, ease: 'power3.out', overwrite: 'auto' },
-          0
-        );
-
-        if (this.gfxSetting !== 'low') {
-          this.cameraCinematicActive = true;
-          tl.to(
-            this.camera.position,
-            { x: f.x * 0.72, y: 1.75, z: 5.1, duration: 0.24, ease: 'power2.out' },
-            0
-          )
-            .to(
-              this.camera,
-              {
-                fov: 41,
-                duration: 0.24,
-                ease: 'power2.out',
-                onUpdate: () => this.camera.updateProjectionMatrix(),
-              },
-              0
-            )
-            .to(
-              this.camera,
-              {
-                fov: 48,
-                duration: 0.4,
-                ease: 'power2.inOut',
-                onUpdate: () => this.camera.updateProjectionMatrix(),
-              },
-              0.42
-            );
-        }
-        this.activeTimelines.push(tl);
       },
       setArenaDim: (dim, hex) => this.arena.setSuperDim(dim, hex),
       onNews: (txt) => this.setNews(txt),
@@ -869,17 +904,67 @@ export class Game {
           this.online.send({ kind: 'EVENT', event: 'HIT', payload: { playerNum: p, combo: c, moveName: m, text: '' } });
         }
       },
+      onImpactFlash: (color, isSuper) => {
+        if (this.gfxSetting === 'low') return;
+        const flashEl = document.getElementById('impact-flash');
+        if (!flashEl) return;
+        flashEl.style.background = `radial-gradient(circle at 50% 50%, rgba(255,255,255,${isSuper ? 0.72 : 0.42}) 0%, ${color}44 45%, rgba(0,0,0,0) 78%)`;
+        gsap.fromTo(
+          flashEl,
+          { opacity: isSuper ? 0.95 : 0.65 },
+          { opacity: 0, duration: isSuper ? 0.28 : 0.16, ease: 'power2.out', overwrite: 'auto' }
+        );
+      },
       onKO: (winner, loser) => this.handleKO(winner, loser),
     };
   }
 
+  private playSuperCueFX(f: Fighter3D): void {
+    this.superCueTimer = 0.25;
+    document.getElementById('super-cue-fighter')!.textContent = f.cfg.name.toUpperCase();
+    document.getElementById('super-cue-title')!.textContent = `${f.cfg.superName.toUpperCase()}!`;
+    const cueEl = document.getElementById('super-cue')!;
+    cueEl.classList.remove('hidden');
+
+    const tl = gsap.timeline({
+      onComplete: () => {
+        this.cameraCinematicActive = false;
+      },
+    });
+    tl.fromTo(
+      cueEl,
+      { xPercent: -25, opacity: 0 },
+      { xPercent: 0, opacity: 1, duration: 0.22, ease: 'power3.out', overwrite: 'auto' },
+      0
+    );
+
+    if (this.gfxSetting !== 'low') {
+      this.cameraCinematicActive = true;
+      tl.to(this.camera.position, { x: f.x * 0.72, y: 1.75, z: 5.1, duration: 0.24, ease: 'power2.out' }, 0)
+        .to(
+          this.camera,
+          { fov: 41, duration: 0.24, ease: 'power2.out', onUpdate: () => this.camera.updateProjectionMatrix() },
+          0
+        )
+        .to(
+          this.camera,
+          { fov: 48, duration: 0.4, ease: 'power2.inOut', onUpdate: () => this.camera.updateProjectionMatrix() },
+          0.42
+        );
+    }
+    this.activeTimelines.push(tl);
+  }
+
   private handleKO(winner: Fighter3D, loser: Fighter3D): void {
     if (this.mode === 'practice') {
-      loser.hp = 100;
+      loser.clearFreeze();
+      loser.hp = MAX_HP;
       loser.state = 'idle';
       return;
     }
     if (this.phase !== 'fight') return;
+    loser.clearFreeze();
+    winner.invincible = false;
     loser.state = 'ko';
     this.phase = 'ko';
     this.phaseTimer = 0;
@@ -896,69 +981,115 @@ export class Game {
   }
 
   private syncHUD(): void {
-    if (!this.p1 || !this.p2) return;
-    document.getElementById('p1-hp-fill')!.style.width = `${this.p1.hp}%`;
-    gsap.to('#p1-hp-trail', { width: `${this.p1.hp}%`, duration: 0.45, ease: 'power2.out', overwrite: 'auto' });
+    if (!this.p1 || !this.p2 || !this.hudRefs) return;
+    const h = this.hudRefs;
+    const p1HpPct = Math.max(0, Math.min(100, (this.p1.hp / this.p1.maxHp) * 100));
+    const p2HpPct = Math.max(0, Math.min(100, (this.p2.hp / this.p2.maxHp) * 100));
+    const p1HpInt = Math.ceil(this.p1.hp);
+    const p2HpInt = Math.ceil(this.p2.hp);
 
-    document.getElementById('p2-hp-fill')!.style.width = `${this.p2.hp}%`;
-    gsap.to('#p2-hp-trail', { width: `${this.p2.hp}%`, duration: 0.45, ease: 'power2.out', overwrite: 'auto' });
+    if (p1HpPct !== this.lastHud.p1HpPct) {
+      this.lastHud.p1HpPct = p1HpPct;
+      if (h.p1HpFill) h.p1HpFill.style.width = `${p1HpPct}%`;
+      gsap.to('#p1-hp-trail', { width: `${p1HpPct}%`, duration: 0.42, ease: 'power2.out', overwrite: 'auto' });
+    }
+    if (p2HpPct !== this.lastHud.p2HpPct) {
+      this.lastHud.p2HpPct = p2HpPct;
+      if (h.p2HpFill) h.p2HpFill.style.width = `${p2HpPct}%`;
+      gsap.to('#p2-hp-trail', { width: `${p2HpPct}%`, duration: 0.42, ease: 'power2.out', overwrite: 'auto' });
+    }
 
     const s1 = Math.floor(this.p1.superMeter);
     const s2 = Math.floor(this.p2.superMeter);
-    const f1 = document.getElementById('p1-super-fill')!;
-    const f2 = document.getElementById('p2-super-fill')!;
-    f1.style.width = `${s1}%`;
-    f2.style.width = `${s2}%`;
-    f1.classList.toggle('ready', s1 >= 100);
-    f2.classList.toggle('ready', s2 >= 100);
-
-    const p1Sub = document.getElementById('p1-subtitle');
-    if (p1Sub) p1Sub.textContent = `${Math.ceil(this.p1.hp)} HP • ${s1 >= 100 ? 'SUPER READY' : `SUPER ${s1}%`}`;
-    const p2Sub = document.getElementById('p2-subtitle');
-    if (p2Sub) p2Sub.textContent = `${Math.ceil(this.p2.hp)} HP • ${s2 >= 100 ? 'SUPER READY' : `SUPER ${s2}%`}`;
-
-    document.querySelector('.touch-btn.act-super')?.classList.toggle('super-ready-cyan', s1 >= 100);
-
-    if (s1 >= 100 && !this.p1ReadyPulsed) {
-      this.p1ReadyPulsed = true;
-      gsap.fromTo('.p1-hud .super-thin-outer, .touch-btn.act-super', { scale: 1 }, { scale: 1.09, duration: 0.2, yoyo: true, repeat: 3, overwrite: 'auto' });
-    } else if (s1 < 100) {
-      this.p1ReadyPulsed = false;
+    if (s1 !== this.lastHud.s1) {
+      this.lastHud.s1 = s1;
+      if (h.p1SuperFill) {
+        h.p1SuperFill.style.width = `${s1}%`;
+        h.p1SuperFill.classList.toggle('ready', s1 >= 100);
+      }
+      h.touchSuper?.classList.toggle('super-ready-cyan', s1 >= 100);
+      if (s1 >= 100 && !this.p1ReadyPulsed) {
+        this.p1ReadyPulsed = true;
+        gsap.fromTo('.p1-hud .super-thin-outer, .touch-btn.act-super', { scale: 1 }, { scale: 1.09, duration: 0.2, yoyo: true, repeat: 3, overwrite: 'auto' });
+      } else if (s1 < 100) {
+        this.p1ReadyPulsed = false;
+      }
+    }
+    if (s2 !== this.lastHud.s2) {
+      this.lastHud.s2 = s2;
+      if (h.p2SuperFill) {
+        h.p2SuperFill.style.width = `${s2}%`;
+        h.p2SuperFill.classList.toggle('ready', s2 >= 100);
+      }
+      if (s2 >= 100 && !this.p2ReadyPulsed) {
+        this.p2ReadyPulsed = true;
+        gsap.fromTo('.p2-hud .super-thin-outer', { scale: 1 }, { scale: 1.09, duration: 0.2, yoyo: true, repeat: 3, overwrite: 'auto' });
+      } else if (s2 < 100) {
+        this.p2ReadyPulsed = false;
+      }
     }
 
-    if (s2 >= 100 && !this.p2ReadyPulsed) {
-      this.p2ReadyPulsed = true;
-      gsap.fromTo('.p2-hud .super-thin-outer', { scale: 1 }, { scale: 1.09, duration: 0.2, yoyo: true, repeat: 3, overwrite: 'auto' });
-    } else if (s2 < 100) {
-      this.p2ReadyPulsed = false;
+    if (p1HpInt !== this.lastHud.p1HpText || s1 === this.lastHud.s1) {
+      if (h.p1Sub && p1HpInt !== this.lastHud.p1HpText) {
+        this.lastHud.p1HpText = p1HpInt;
+        h.p1Sub.textContent = `${p1HpInt}/${this.p1.maxHp} HP • ${s1 >= 100 ? 'SUPER READY' : `SUPER ${s1}%`}`;
+      } else if (h.p1Sub) {
+        const expected = `${p1HpInt}/${this.p1.maxHp} HP • ${s1 >= 100 ? 'SUPER READY' : `SUPER ${s1}%`}`;
+        if (h.p1Sub.textContent !== expected) h.p1Sub.textContent = expected;
+      }
+    }
+    if (p2HpInt !== this.lastHud.p2HpText || s2 === this.lastHud.s2) {
+      if (h.p2Sub) {
+        const expected = `${p2HpInt}/${this.p2.maxHp} HP • ${s2 >= 100 ? 'SUPER READY' : `SUPER ${s2}%`}`;
+        if (h.p2Sub.textContent !== expected) {
+          this.lastHud.p2HpText = p2HpInt;
+          h.p2Sub.textContent = expected;
+        }
+      }
     }
 
-    const timerBox = document.getElementById('match-timer')!;
     const isPractice = this.mode === 'practice';
-    if (isPractice) {
-      timerBox.textContent = '∞';
-      timerBox.classList.add('infinite');
-      timerBox.classList.remove('low-time');
-      document.getElementById('round-label')!.textContent = 'PRACTICE';
-    } else {
-      const secs = Math.ceil(this.timer);
-      timerBox.textContent = String(secs).padStart(2, '0');
-      timerBox.classList.remove('infinite');
-      timerBox.classList.toggle('low-time', secs <= 10 && this.phase === 'fight');
-      document.getElementById('round-label')!.textContent = `ROUND ${this.round}`;
+    const secs = Math.ceil(this.timer);
+    if (
+      isPractice !== this.lastHud.isPractice ||
+      secs !== this.lastHud.secs ||
+      this.round !== this.lastHud.round ||
+      this.phase !== this.lastHud.phase
+    ) {
+      this.lastHud.isPractice = isPractice;
+      this.lastHud.secs = secs;
+      this.lastHud.round = this.round;
+      this.lastHud.phase = this.phase;
+      if (h.timerBox && h.roundLabel) {
+        if (isPractice) {
+          h.timerBox.textContent = '∞';
+          h.timerBox.classList.add('infinite');
+          h.timerBox.classList.remove('low-time');
+          h.roundLabel.textContent = 'PRACTICE';
+        } else {
+          h.timerBox.textContent = String(secs).padStart(2, '0');
+          h.timerBox.classList.remove('infinite');
+          h.timerBox.classList.toggle('low-time', secs <= 10 && this.phase === 'fight');
+          h.roundLabel.textContent = `ROUND ${this.round}`;
+        }
+      }
     }
 
-    const p1Pips = document.getElementById('p1-pips')!.children;
-    const p2Pips = document.getElementById('p2-pips')!.children;
-    for (let i = 0; i < 2; i++) {
-      p1Pips[i].classList.toggle('won', i < this.p1Wins);
-      p2Pips[i].classList.toggle('won', i < this.p2Wins);
+    if (this.p1Wins !== this.lastHud.p1Wins || this.p2Wins !== this.lastHud.p2Wins) {
+      this.lastHud.p1Wins = this.p1Wins;
+      this.lastHud.p2Wins = this.p2Wins;
+      if (h.p1Pips && h.p2Pips) {
+        for (let i = 0; i < 2; i++) {
+          h.p1Pips.children[i]?.classList.toggle('won', i < this.p1Wins);
+          h.p2Pips.children[i]?.classList.toggle('won', i < this.p2Wins);
+        }
+      }
     }
   }
 
   private updateCamera(dt: number): void {
     if (!this.p1 || !this.p2) {
-      this.camera.position.lerp(new THREE.Vector3(0, 2.3, 8.2), dt * 3);
+      this.camera.position.lerp(this.idleCamPos, dt * 3);
       this.camera.lookAt(0, 1.3, 0);
       return;
     }
@@ -1043,7 +1174,7 @@ export class Game {
           }
         } else if (this.phase === 'ko') {
           this.phaseTimer += dt;
-          const hooks = this.createHooks();
+          const hooks = this.cachedHooks;
           const empty = this.input.pollP2();
           this.p1.update(simDt, empty, this.p2, hooks);
           this.p2.update(simDt, empty, this.p1, hooks);
@@ -1059,18 +1190,19 @@ export class Game {
             }
           }
         } else {
-          if (this.mode !== 'practice') {
+          const superActive = this.p1.state === 'super' || this.p2.state === 'super';
+          if (this.mode !== 'practice' && !superActive) {
             this.timer = Math.max(0, this.timer - dt);
-          } else {
+          } else if (this.mode === 'practice') {
             // Practice mode: auto-refill HP after 1.8s of no hits, optional 100% Super
-            if (this.p2.hp < 100 || this.p1.hp < 100) {
+            if (this.p2.hp < MAX_HP || this.p1.hp < MAX_HP) {
               if (this.p2.state === 'hitstun' || this.p1.state === 'hitstun') {
                 this.practiceHealTimer = 0;
               } else {
                 this.practiceHealTimer += dt;
                 if (this.practiceHealTimer >= 1.8) {
-                  this.p1.hp = 100;
-                  this.p2.hp = 100;
+                  this.p1.hp = MAX_HP;
+                  this.p2.hp = MAX_HP;
                   this.p2.state = 'idle';
                 }
               }
@@ -1102,7 +1234,7 @@ export class Game {
               this.online.send({ kind: 'INPUT', input: pkt });
             }
           } else {
-            const hooks = this.createHooks();
+            const hooks = this.cachedHooks;
             const p1In = this.input.pollP1(this.mode === 'pvp');
             const p2In =
               this.mode === 'online'
@@ -1115,13 +1247,9 @@ export class Game {
             this.p1.update(dt, p1In, this.p2, hooks);
             this.p2.update(dt, p2In, this.p1, hooks);
 
-            const dx = this.p2.x - this.p1.x;
-            if (Math.abs(dx) < 0.75 && Math.abs(this.p2.y - this.p1.y) < 1.2) {
-              const push = (0.75 - Math.abs(dx)) / 2;
-              const sign = dx >= 0 ? 1 : -1;
-              this.p1.x -= sign * push;
-              this.p2.x += sign * push;
-            }
+            // Custom physics: solid mass-weighted fighter pushbox collision + tumbling 3D debris
+            this.physics.resolvePairCollision(this.p1, this.p2, 0.96);
+            this.physics.step(dt);
 
             for (let i = this.projectiles.length - 1; i >= 0; i--) {
               const p = this.projectiles[i];
@@ -1131,6 +1259,18 @@ export class Game {
               if (p.bounces && p.mesh.position.y <= p.radius) {
                 p.mesh.position.y = p.radius;
                 p.vy = Math.abs(p.vy) * 0.72;
+                this.particles.burst(p.mesh.position.x, 0.08, 0.4, 0xd6d3d1, 4, 2.2);
+              }
+              if (this.gfxSetting !== 'low' && Math.random() < (p.isSuper ? 0.85 : 0.45)) {
+                this.particles.spawnStreaks(
+                  p.mesh.position.x,
+                  p.mesh.position.y,
+                  0.4,
+                  p.color,
+                  -Math.sign(p.vx || 1),
+                  p.isSuper ? 2 : 1,
+                  p.isSuper ? 4.2 : 2.5
+                );
               }
               if (Math.abs(p.mesh.position.x) > 8.5 || p.mesh.position.y < -0.5) {
                 this.scene.remove(p.mesh);
@@ -1144,6 +1284,7 @@ export class Game {
                   p.owner = target;
                   this.audio.playDeflect();
                   this.audio.playBigHitMeme();
+                  this.particles.spawnBlockEffect(p.mesh.position.x, p.mesh.position.y, 0.4, Math.sign(p.vx));
                   this.spawnFloatingTag(target.x, target.y + 1.9, 'DEFLECT!', '#4ade80');
                   this.setNews('SAPTAK NE BOLA: WAH KYA SHOT HAI — DEFLECT!');
                   continue;

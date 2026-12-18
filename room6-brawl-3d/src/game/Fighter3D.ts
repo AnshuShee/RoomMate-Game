@@ -2,7 +2,8 @@ import * as THREE from 'three';
 import type { FighterConfig, FighterId } from './Roster';
 import type { AudioSystem } from './AudioSystem';
 import type { Particles3D } from './Particles3D';
-import { loadFighterCutouts, type FighterCutoutSet } from './AssetLoader';
+import type { PhysicsWorld } from './PhysicsWorld';
+import { loadFighterCutouts, loadFighterModel, type FighterCutoutSet } from './AssetLoader';
 import type { FighterSnapshot } from './OnlineManager';
 
 export interface FighterInput {
@@ -40,14 +41,17 @@ export interface Projectile3D {
 export interface GameHooks {
   audio: AudioSystem;
   particles: Particles3D;
+  physics: PhysicsWorld;
   spawnProjectile: (p: Projectile3D) => void;
   triggerHitStop: (dur: number) => void;
   triggerShake: (mag: number, dur: number) => void;
   triggerSuperCue: (f: Fighter3D) => void;
+  onSuperStart: (attacker: Fighter3D, freezeDur: number) => void;
   setArenaDim: (dim: boolean, hex?: number) => void;
   onNews: (text: string) => void;
   onFloatingTag: (x: number, y: number, text: string, color: string) => void;
   onCombo: (playerNum: 1 | 2, count: number, moveName: string) => void;
+  onImpactFlash: (color: string, isSuper: boolean) => void;
   onKO: (winner: Fighter3D, loser: Fighter3D) => void;
 }
 
@@ -69,10 +73,16 @@ interface Afterimage {
   life: number;
 }
 
+export const MAX_HP = 180;
 const GRAVITY = 24;
 const JUMP_VEL = 9.4;
+const GROUND_ACCEL = 42;
+const GROUND_FRICTION = 30;
+const AIR_ACCEL = 16;
+const SLIDE_FRICTION = 10;
 const STAGE_MIN_X = -6.8;
 const STAGE_MAX_X = 6.8;
+const FREEZE_TINT = new THREE.Color(0x64748b);
 
 export class Fighter3D {
   public readonly cfg: FighterConfig;
@@ -86,13 +96,17 @@ export class Fighter3D {
   public vy = 0;
   public facing: 1 | -1;
 
-  public hp = 100;
+  public hp = MAX_HP;
+  public readonly maxHp = MAX_HP;
   public superMeter = 0;
   public state: FighterState = 'idle';
   public stateTimer = 0;
   public stateDuration = 0;
   public blockStartTimer = 0;
   public speedBoostTimer = 0;
+  public superFrozen = false;
+  public freezeTimer = 0;
+  public invincible = false;
 
   private attackHitApplied = false;
   private superPhase = 0;
@@ -103,7 +117,19 @@ export class Fighter3D {
   private animTime = 0;
   private hitWhiteFrames = 0;
   private landSquashTimer = 0;
+  private landSquashStrength = 0.14;
   private afterimageCooldown = 0;
+  private prevVx = 0;
+  private leanAngle = 0;
+  private leanVel = 0;
+  private skullLagX = 0;
+  private skullLagY = 0;
+  private skullLagVx = 0;
+  private skullLagVy = 0;
+  private groundBounceReady = false;
+  private wallBounceReady = false;
+  private slideDustTimer = 0;
+  private gravityScale = 1;
 
   private spriteMesh!: THREE.Mesh;
   private spriteMat!: THREE.MeshStandardMaterial;
@@ -113,6 +139,44 @@ export class Fighter3D {
   private propPivot = new THREE.Group();
   private offHandPivot = new THREE.Group();
   private cutouts: FighterCutoutSet | null = null;
+  private glbRoot: THREE.Group | null = null;
+  private glbMatStates: {
+    mat: THREE.MeshStandardMaterial;
+    origColor: THREE.Color;
+    origEmissive: THREE.Color;
+    origEmissiveIntensity: number;
+  }[] = [];
+  private glbSkullParts: {
+    obj: THREE.Object3D;
+    basePos: THREE.Vector3;
+    baseRot: THREE.Euler;
+    isRune: boolean;
+    idx: number;
+  }[] = [];
+  private glbBones = new Map<
+    string,
+    {
+      bone: THREE.Bone;
+      restLocalQ: THREE.Quaternion;
+      restWorldQ: THREE.Quaternion;
+      restWorldInvQ: THREE.Quaternion;
+      restLocalPos: THREE.Vector3;
+      curPitch: number;
+      curYaw: number;
+      curRoll: number;
+    }
+  >();
+  private glbModelRef: THREE.Group | null = null;
+  private glbHandBone: THREE.Bone | null = null;
+  private glbLastDt = 0.016;
+  private tmpQuat = new THREE.Quaternion();
+  private tmpEuler = new THREE.Euler(0, 0, 0, 'YXZ');
+  private tmpDeltaQ = new THREE.Quaternion();
+  private tmpHandWorld = new THREE.Vector3();
+  private tmpSkullTarget = new THREE.Vector3();
+  private accentColor = new THREE.Color();
+  private bufferedAction: 'light' | 'heavy' | 'grab' | 'super' | 'jump' | null = null;
+  private bufferTimer = 0;
   private afterimages: Afterimage[] = [];
   private vfxGroup = new THREE.Group();
   private scene: THREE.Scene;
@@ -125,6 +189,7 @@ export class Fighter3D {
     this.playerNum = playerNum;
     this.x = startX;
     this.facing = playerNum === 1 ? 1 : -1;
+    this.accentColor.setHex(cfg.color);
 
     this.buildBillboard();
     this.group.position.set(this.x, 0, 0.4);
@@ -137,6 +202,108 @@ export class Fighter3D {
       this.spriteMat.map = set.idle;
       this.spriteMat.needsUpdate = true;
     });
+
+    // If this fighter has a real 3D GLB model (e.g. Souvik), upgrade from 2.5D cutout to full 3D!
+    loadFighterModel(this.id).then((model) => {
+      if (this.disposed || !model) return;
+      this.attachGLBModel(model);
+    });
+  }
+
+  private attachGLBModel(model: THREE.Group): void {
+    // Normalize scale so fighter body matches ~2.12m tall (grounded cleanly at y = 0, centered on torso)
+    const bodyNode =
+      model.getObjectByName('Souvik_Body') ??
+      model.getObjectByName('Atul_Body') ??
+      model.getObjectByName('Arjun_Body') ??
+      model;
+    model.updateMatrixWorld(true);
+    const fullBox = new THREE.Box3().setFromObject(model);
+    const bodyBox = new THREE.Box3().setFromObject(bodyNode);
+    const rawHeight = Math.max(0.01, bodyBox.max.y - bodyBox.min.y || fullBox.max.y - fullBox.min.y);
+    const targetHeight = this.id === 'atul' ? 2.18 : this.id === 'arjun' ? 2.14 : 2.12;
+    const scale = targetHeight / rawHeight;
+
+    model.scale.setScalar(scale);
+    model.updateMatrixWorld(true);
+    const scaledBodyBox = new THREE.Box3().setFromObject(bodyNode);
+    const bodyCenterX = (scaledBodyBox.min.x + scaledBodyBox.max.x) * 0.5;
+    const bodyCenterZ = (scaledBodyBox.min.z + scaledBodyBox.max.z) * 0.5;
+    model.position.set(-bodyCenterX, -scaledBodyBox.min.y, -bodyCenterZ);
+
+    const root = new THREE.Group();
+    root.add(model);
+
+    // Cache all rigged bones with their exact rest-pose world/local quaternions
+    // so model-space pitch/yaw/roll bends elbows, knees, thighs & shoulders accurately!
+    model.updateMatrixWorld(true);
+    const wantedBones = new Set([
+      'Hips', 'Spine', 'Chest', 'Head',
+      'UpperArm_R', 'Forearm_R', 'Hand_R',
+      'UpperArm_L', 'Forearm_L', 'Hand_L',
+      'Thigh_R', 'Shin_R', 'Foot_R',
+      'Thigh_L', 'Shin_L', 'Foot_L',
+    ]);
+    let runeIdx = 0;
+    model.traverse((obj) => {
+      if (obj instanceof THREE.Bone && wantedBones.has(obj.name)) {
+        const restWorldQ = new THREE.Quaternion();
+        obj.getWorldQuaternion(restWorldQ);
+        const restWorldInvQ = restWorldQ.clone().invert();
+        this.glbBones.set(obj.name, {
+          bone: obj,
+          restLocalQ: obj.quaternion.clone(),
+          restWorldQ,
+          restWorldInvQ,
+          restLocalPos: obj.position.clone(),
+          curPitch: 0,
+          curYaw: 0,
+          curRoll: 0,
+        });
+        if (obj.name === 'Hand_R') this.glbHandBone = obj;
+      }
+      if (obj instanceof THREE.Mesh) {
+        obj.castShadow = true;
+        obj.receiveShadow = true;
+        const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+        const cloned = mats.map((m) => {
+          const c = m.clone();
+          if (c instanceof THREE.MeshStandardMaterial) {
+            this.glbMatStates.push({
+              mat: c,
+              origColor: c.color.clone(),
+              origEmissive: c.emissive.clone(),
+              origEmissiveIntensity: c.emissiveIntensity,
+            });
+          }
+          return c;
+        });
+        obj.material = Array.isArray(obj.material) ? cloned : cloned[0];
+      }
+      if (obj.name.startsWith('Souvik_Skull') || obj.name.startsWith('Skull_Rune_')) {
+        this.glbSkullParts.push({
+          obj,
+          basePos: obj.position.clone(),
+          baseRot: obj.rotation.clone(),
+          isRune: obj.name.startsWith('Skull_Rune_'),
+          idx: runeIdx++,
+        });
+      }
+    });
+
+    this.glbModelRef = model;
+    this.glbRoot = root;
+    this.group.add(root);
+
+    // Hide 2.5D billboard & primitive prop rig so only the detailed 3D GLB renders
+    this.spriteMesh.visible = false;
+    this.handRigGroup.visible = false;
+
+    // Immediately match current freeze/facing pose
+    if (this.superFrozen) {
+      for (const st of this.glbMatStates) st.mat.color.setHex(0x64748b);
+    }
+    this.animateGLB();
   }
 
   dispose(): void {
@@ -187,78 +354,183 @@ export class Fighter3D {
     this.buildPropRig();
   }
 
+  private makeFootballTexture(): THREE.CanvasTexture {
+    const c = document.createElement('canvas');
+    c.width = 128;
+    c.height = 128;
+    const ctx = c.getContext('2d')!;
+    ctx.fillStyle = '#f8fafc';
+    ctx.fillRect(0, 0, 128, 128);
+    ctx.strokeStyle = '#64748b';
+    ctx.lineWidth = 2;
+    ctx.fillStyle = '#0f172a';
+    const spots: [number, number, number][] = [
+      [32, 32, 14], [96, 32, 14], [64, 64, 15], [32, 96, 14], [96, 96, 14],
+    ];
+    for (const [sx, sy, r] of spots) {
+      ctx.beginPath();
+      for (let i = 0; i < 5; i++) {
+        const a = (i * Math.PI * 2) / 5 - Math.PI / 2;
+        const px = sx + Math.cos(a) * r;
+        const py = sy + Math.sin(a) * r;
+        if (i === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      }
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+    }
+    const tex = new THREE.CanvasTexture(c);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    return tex;
+  }
+
+  private makeCricketBallTexture(): THREE.CanvasTexture {
+    const c = document.createElement('canvas');
+    c.width = 64;
+    c.height = 64;
+    const ctx = c.getContext('2d')!;
+    ctx.fillStyle = '#b91c1c';
+    ctx.fillRect(0, 0, 64, 64);
+    ctx.strokeStyle = '#fef2f2';
+    ctx.lineWidth = 2.5;
+    ctx.setLineDash([4, 3]);
+    ctx.beginPath();
+    ctx.moveTo(0, 29);
+    ctx.lineTo(64, 29);
+    ctx.moveTo(0, 35);
+    ctx.lineTo(64, 35);
+    ctx.stroke();
+    const tex = new THREE.CanvasTexture(c);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    return tex;
+  }
+
   private buildPropRig(): void {
     if (this.id === 'souvik') {
+      // Multi-part glowing 3D skull + sculpted jaw + dark eye sockets + orbiting rune ring
       const aura = new THREE.Mesh(
-        new THREE.SphereGeometry(0.2, 10, 10),
-        new THREE.MeshBasicMaterial({ color: 0xa855f7, transparent: true, opacity: 0.35 })
+        new THREE.SphereGeometry(0.24, 12, 12),
+        new THREE.MeshBasicMaterial({ color: 0xa855f7, transparent: true, opacity: 0.32, blending: THREE.AdditiveBlending, depthWrite: false })
       );
-      const skull = new THREE.Mesh(
-        new THREE.SphereGeometry(0.13, 10, 10),
-        new THREE.MeshStandardMaterial({ color: 0xf3e8ff, emissive: 0x581c87, emissiveIntensity: 0.4 })
+      const boneMat = new THREE.MeshStandardMaterial({ color: 0xf3e8ff, emissive: 0x6b21a8, emissiveIntensity: 0.45, roughness: 0.45 });
+      const cranium = new THREE.Mesh(new THREE.SphereGeometry(0.135, 12, 12), boneMat);
+      cranium.scale.set(1, 1.08, 1.05);
+      const jaw = new THREE.Mesh(new THREE.BoxGeometry(0.13, 0.08, 0.12), boneMat);
+      jaw.position.set(0, -0.11, 0.03);
+      const socketMat = new THREE.MeshBasicMaterial({ color: 0x2e1065 });
+      const eyeL = new THREE.Mesh(new THREE.SphereGeometry(0.032, 8, 8), socketMat);
+      eyeL.position.set(0.045, 0.01, 0.11);
+      const eyeR = new THREE.Mesh(new THREE.SphereGeometry(0.032, 8, 8), socketMat);
+      eyeR.position.set(-0.045, 0.01, 0.11);
+      const runeRing = new THREE.Mesh(
+        new THREE.TorusGeometry(0.2, 0.012, 6, 20),
+        new THREE.MeshBasicMaterial({ color: 0xd8b4fe, blending: THREE.AdditiveBlending })
       );
-      this.propPivot.add(aura, skull);
+      runeRing.rotation.x = Math.PI / 2.4;
+      this.propPivot.add(aura, cranium, jaw, eyeL, eyeR, runeRing);
     } else if (this.id === 'atul') {
+      // Detailed Indian Bhala: varnished shaft + brass grip rings + diamond blade + dual saffron tassels
       const shaft = new THREE.Mesh(
-        new THREE.CylinderGeometry(0.025, 0.025, 1.85, 6),
-        new THREE.MeshStandardMaterial({ color: 0x92400e })
+        new THREE.CylinderGeometry(0.026, 0.024, 1.9, 8),
+        new THREE.MeshStandardMaterial({ color: 0x7c2d12, roughness: 0.65 })
       );
       shaft.rotation.z = Math.PI / 2;
-      shaft.position.x = 0.2;
+      shaft.position.x = 0.22;
+      const ringMat = new THREE.MeshStandardMaterial({ color: 0xf59e0b, metalness: 0.85, roughness: 0.25 });
+      const band1 = new THREE.Mesh(new THREE.CylinderGeometry(0.033, 0.033, 0.08, 8), ringMat);
+      band1.rotation.z = Math.PI / 2;
+      band1.position.x = 0.96;
+      const band2 = band1.clone();
+      band2.position.x = 0.0;
       const tip = new THREE.Mesh(
-        new THREE.ConeGeometry(0.075, 0.24, 6),
-        new THREE.MeshStandardMaterial({ color: 0xe2e8f0, metalness: 0.8, roughness: 0.2 })
+        new THREE.ConeGeometry(0.082, 0.34, 4),
+        new THREE.MeshStandardMaterial({ color: 0xf1f5f9, metalness: 0.92, roughness: 0.14 })
       );
       tip.rotation.z = -Math.PI / 2;
-      tip.position.x = 1.15;
-      const tassel = new THREE.Mesh(
-        new THREE.ConeGeometry(0.06, 0.18, 6),
-        new THREE.MeshBasicMaterial({ color: 0xf97316 })
-      );
-      tassel.position.set(0.95, -0.09, 0);
-      this.propPivot.add(shaft, tip, tassel);
+      tip.scale.set(1, 1, 0.45);
+      tip.position.x = 1.24;
+      const tasselMat = new THREE.MeshBasicMaterial({ color: 0xf97316 });
+      const tassel1 = new THREE.Mesh(new THREE.ConeGeometry(0.055, 0.2, 6), tasselMat);
+      tassel1.position.set(0.96, -0.1, 0.02);
+      const tassel2 = new THREE.Mesh(new THREE.ConeGeometry(0.045, 0.16, 6), tasselMat);
+      tassel2.position.set(0.91, -0.12, -0.02);
+      this.propPivot.add(shaft, band1, band2, tip, tassel1, tassel2);
     } else if (this.id === 'arjun') {
-      const fistMat = new THREE.MeshStandardMaterial({ color: 0xf8fafc, roughness: 0.5 });
-      const rFist = new THREE.Mesh(new THREE.SphereGeometry(0.12, 10, 10), fistMat);
-      const lFist = new THREE.Mesh(new THREE.SphereGeometry(0.12, 10, 10), fistMat);
-      this.propPivot.add(rFist);
-      this.offHandPivot.add(lFist);
+      // Multi-part taped boxing fists with white knuckle wraps + crimson wrist strap
+      const buildFist = (target: THREE.Group) => {
+        const tapeMat = new THREE.MeshStandardMaterial({ color: 0xf8fafc, roughness: 0.55 });
+        const strapMat = new THREE.MeshStandardMaterial({ color: 0xef4444, roughness: 0.5 });
+        const knuckles = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.14, 0.15), tapeMat);
+        const thumb = new THREE.Mesh(new THREE.SphereGeometry(0.06, 8, 8), tapeMat);
+        thumb.position.set(0.05, -0.05, 0.08);
+        const wrist = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.075, 0.08, 10), strapMat);
+        wrist.rotation.z = Math.PI / 2;
+        wrist.position.x = -0.11;
+        target.add(knuckles, thumb, wrist);
+      };
+      buildFist(this.propPivot);
+      buildFist(this.offHandPivot);
     } else if (this.id === 'saptak') {
-      const bat = new THREE.Mesh(
-        new THREE.BoxGeometry(0.11, 0.88, 0.05),
-        new THREE.MeshStandardMaterial({ color: 0xeab308, roughness: 0.5 })
+      // Detailed beveled willow cricket bat + rubber grip + stitched red leather ball
+      const blade = new THREE.Mesh(
+        new THREE.BoxGeometry(0.13, 0.88, 0.055),
+        new THREE.MeshStandardMaterial({ color: 0xfde047, roughness: 0.5 })
       );
-      bat.position.y = 0.35;
+      blade.position.y = 0.36;
+      const spine = new THREE.Mesh(
+        new THREE.BoxGeometry(0.05, 0.78, 0.075),
+        new THREE.MeshStandardMaterial({ color: 0xeab308, roughness: 0.45 })
+      );
+      spine.position.set(0, 0.34, -0.02);
+      const sticker = new THREE.Mesh(
+        new THREE.BoxGeometry(0.135, 0.16, 0.062),
+        new THREE.MeshBasicMaterial({ color: 0x16a34a })
+      );
+      sticker.position.y = 0.56;
       const handle = new THREE.Mesh(
-        new THREE.CylinderGeometry(0.03, 0.03, 0.28, 6),
-        new THREE.MeshStandardMaterial({ color: 0x1e293b })
+        new THREE.CylinderGeometry(0.03, 0.032, 0.32, 8),
+        new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.85 })
       );
-      handle.position.y = -0.15;
-      this.propPivot.add(bat, handle);
+      handle.position.y = -0.18;
+      this.propPivot.add(blade, spine, sticker, handle);
 
       const ball = new THREE.Mesh(
-        new THREE.SphereGeometry(0.075, 8, 8),
-        new THREE.MeshStandardMaterial({ color: 0xdc2626, roughness: 0.4 })
+        new THREE.SphereGeometry(0.082, 12, 12),
+        new THREE.MeshStandardMaterial({ map: this.makeCricketBallTexture(), roughness: 0.35 })
       );
       this.offHandPivot.add(ball);
     } else if (this.id === 'anshu') {
+      // Glossy stitched pentagon football
       const ball = new THREE.Mesh(
-        new THREE.SphereGeometry(0.16, 10, 10),
-        new THREE.MeshStandardMaterial({ color: 0xf8fafc, roughness: 0.5 })
+        new THREE.SphereGeometry(0.175, 16, 16),
+        new THREE.MeshStandardMaterial({ map: this.makeFootballTexture(), roughness: 0.32, metalness: 0.08 })
       );
       this.propPivot.add(ball);
     } else if (this.id === 'rakshit') {
-      const nozzle = new THREE.Mesh(
-        new THREE.CylinderGeometry(0.04, 0.04, 0.26, 8),
-        new THREE.MeshStandardMaterial({ color: 0xe2e8f0, metalness: 0.85, roughness: 0.18 })
+      // Detailed chrome handheld jet spray gun + red trigger + multi-coil metallic hose
+      const chromeMat = new THREE.MeshStandardMaterial({ color: 0xf1f5f9, metalness: 0.9, roughness: 0.14 });
+      const barrel = new THREE.Mesh(new THREE.CylinderGeometry(0.04, 0.036, 0.28, 10), chromeMat);
+      barrel.rotation.z = Math.PI / 2;
+      barrel.position.set(0.04, 0.04, 0);
+      const nozzleHead = new THREE.Mesh(new THREE.CylinderGeometry(0.056, 0.04, 0.06, 10), chromeMat);
+      nozzleHead.rotation.z = Math.PI / 2;
+      nozzleHead.position.set(0.19, 0.04, 0);
+      const grip = new THREE.Mesh(new THREE.BoxGeometry(0.07, 0.16, 0.05), chromeMat);
+      grip.position.set(-0.04, -0.05, 0);
+      grip.rotation.z = 0.25;
+      const trigger = new THREE.Mesh(
+        new THREE.BoxGeometry(0.03, 0.09, 0.03),
+        new THREE.MeshStandardMaterial({ color: 0xdc2626, roughness: 0.4 })
       );
-      nozzle.rotation.z = Math.PI / 2;
-      const hose = new THREE.Mesh(
-        new THREE.TorusGeometry(0.11, 0.018, 6, 12),
-        new THREE.MeshStandardMaterial({ color: 0x94a3b8, metalness: 0.6 })
-      );
-      hose.position.set(-0.08, -0.1, 0);
-      this.propPivot.add(nozzle, hose);
+      trigger.position.set(0.01, -0.04, 0);
+      const hoseMat = new THREE.MeshStandardMaterial({ color: 0x94a3b8, metalness: 0.72, roughness: 0.28 });
+      for (let i = 0; i < 3; i++) {
+        const coil = new THREE.Mesh(new THREE.TorusGeometry(0.085, 0.015, 6, 14), hoseMat);
+        coil.position.set(-0.08 - i * 0.03, -0.17 - i * 0.035, 0);
+        this.propPivot.add(coil);
+      }
+      this.propPivot.add(barrel, nozzleHead, grip, trigger);
     }
   }
 
@@ -272,6 +544,29 @@ export class Fighter3D {
 
   addSuper(amount: number): void {
     this.superMeter = Math.min(100, this.superMeter + amount);
+  }
+
+  freezeForSuper(duration: number): void {
+    this.superFrozen = true;
+    this.freezeTimer = duration;
+    this.vx = 0;
+    this.vy = 0;
+    if (this.state === 'light' || this.state === 'heavy' || this.state === 'grab' || this.state === 'jump') {
+      this.state = this.isGrounded ? 'idle' : 'jump';
+    }
+    this.spriteMat.color.setHex(0x64748b); // Cool darkened freeze tint
+    for (const st of this.glbMatStates) {
+      st.mat.color.copy(st.origColor).multiply(FREEZE_TINT);
+    }
+  }
+
+  clearFreeze(): void {
+    this.superFrozen = false;
+    this.freezeTimer = 0;
+    this.spriteMat.color.setHex(0xffffff);
+    for (const st of this.glbMatStates) {
+      st.mat.color.copy(st.origColor);
+    }
   }
 
   applyRemoteSnapshot(snap: FighterSnapshot, dt: number): void {
@@ -297,6 +592,7 @@ export class Fighter3D {
   }
 
   private spawnAfterimage(color: number): void {
+    if (this.glbRoot) return; // Skip flat sprite ghosts for full 3D GLB fighters
     if (!this.spriteMat.map) return;
     const mat = new THREE.MeshBasicMaterial({
       map: this.spriteMat.map,
@@ -316,7 +612,32 @@ export class Fighter3D {
   }
 
   update(dt: number, input: FighterInput, opponent: Fighter3D, hooks: GameHooks): void {
+    // Frozen during opponent's SHAKTI Superpower
+    if (this.superFrozen) {
+      this.freezeTimer -= dt;
+      this.vx = 0;
+      this.vy = 0;
+      if (this.freezeTimer <= 0) {
+        this.clearFreeze();
+      }
+      return;
+    }
+
+    this.glbLastDt = Math.min(Math.max(dt, 0.001), 0.05);
+    this.gravityScale = 1;
     this.animTime += dt;
+    if (this.slideDustTimer > 0) this.slideDustTimer -= dt;
+
+    // Input buffer (0.14s) so combos & jump/super presses never get dropped during hitstun/recovery!
+    if (input.justSuper) { this.bufferedAction = 'super'; this.bufferTimer = 0.16; }
+    else if (input.justGrab) { this.bufferedAction = 'grab'; this.bufferTimer = 0.14; }
+    else if (input.justHeavy) { this.bufferedAction = 'heavy'; this.bufferTimer = 0.14; }
+    else if (input.justLight) { this.bufferedAction = 'light'; this.bufferTimer = 0.14; }
+    else if (input.justJump) { this.bufferedAction = 'jump'; this.bufferTimer = 0.12; }
+    else if (this.bufferTimer > 0) {
+      this.bufferTimer -= dt;
+      if (this.bufferTimer <= 0) this.bufferedAction = null;
+    }
     if (this.landSquashTimer > 0) this.landSquashTimer = Math.max(0, this.landSquashTimer - dt);
     if (this.afterimageCooldown > 0) this.afterimageCooldown -= dt;
 
@@ -341,14 +662,29 @@ export class Fighter3D {
     }
     if (this.speedBoostTimer > 0) this.speedBoostTimer -= dt;
 
-    // 2-frame white emissive hit-flash
+    // 2-frame white emissive hit-flash or attacker SHAKTI spotlight glow
     if (this.hitWhiteFrames > 0) {
       this.spriteMat.emissive.setHex(0xffffff);
       this.spriteMat.emissiveIntensity = 1.4;
+      for (const st of this.glbMatStates) {
+        st.mat.emissive.setHex(0xffffff);
+        st.mat.emissiveIntensity = 1.35;
+      }
       this.hitWhiteFrames--;
+    } else if (this.state === 'super') {
+      this.spriteMat.emissive.setHex(this.cfg.color);
+      this.spriteMat.emissiveIntensity = 0.35;
+      for (const st of this.glbMatStates) {
+        st.mat.emissive.copy(st.origEmissive).lerp(this.accentColor, 0.35);
+        st.mat.emissiveIntensity = Math.max(st.origEmissiveIntensity, 0.55);
+      }
     } else {
       this.spriteMat.emissive.setHex(0x000000);
       this.spriteMat.emissiveIntensity = 0;
+      for (const st of this.glbMatStates) {
+        st.mat.emissive.copy(st.origEmissive);
+        st.mat.emissiveIntensity = st.origEmissiveIntensity;
+      }
     }
 
     if (this.canAct) {
@@ -368,7 +704,9 @@ export class Fighter3D {
     }
 
     if (this.state === 'ko') {
-      this.vx *= 0.88;
+      const decel = this.isGrounded ? SLIDE_FRICTION * 0.85 : 1.5;
+      if (Math.abs(this.vx) <= decel * dt) this.vx = 0;
+      else this.vx -= Math.sign(this.vx) * decel * dt;
       this.applyPhysics(dt, hooks);
       this.animateBillboard();
       return;
@@ -376,9 +714,14 @@ export class Fighter3D {
 
     if (this.state === 'hitstun') {
       this.stateTimer += dt;
-      this.vx *= 0.88;
-      if (this.stateTimer >= this.stateDuration) {
-        this.state = this.isGrounded ? 'idle' : 'jump';
+      const decel = this.isGrounded ? SLIDE_FRICTION : 1.2;
+      if (Math.abs(this.vx) <= decel * dt) this.vx = 0;
+      else this.vx -= Math.sign(this.vx) * decel * dt;
+      if (this.stateTimer >= this.stateDuration && this.isGrounded) {
+        this.state = 'idle';
+        this.stateTimer = 0;
+      } else if (this.stateTimer >= this.stateDuration + 0.18 && !this.isGrounded) {
+        this.state = 'jump';
         this.stateTimer = 0;
       }
       this.applyPhysics(dt, hooks);
@@ -387,6 +730,22 @@ export class Fighter3D {
     }
 
     if (this.state === 'light' || this.state === 'heavy' || this.state === 'grab') {
+      // Fighting-game combo cancel: allow Light hit-recovery -> Heavy or Super, and Heavy hit-recovery -> Super!
+      const prog = this.stateDuration > 0 ? this.stateTimer / this.stateDuration : 0;
+      if (this.attackHitApplied && prog >= 0.48) {
+        if (this.bufferedAction === 'super' && this.superMeter >= 100 && this.isGrounded) {
+          this.bufferedAction = null;
+          this.bufferTimer = 0;
+          this.startSuper(hooks, opponent);
+          return;
+        }
+        if (this.state === 'light' && this.bufferedAction === 'heavy') {
+          this.bufferedAction = null;
+          this.bufferTimer = 0;
+          this.startHeavy(hooks);
+          return;
+        }
+      }
       this.updateAttackState(dt, opponent, hooks);
       this.applyPhysics(dt, hooks);
       this.animateBillboard();
@@ -404,27 +763,35 @@ export class Fighter3D {
       return;
     }
 
-    // Actionable states
-    if (input.justSuper && this.superMeter >= 100 && this.isGrounded) {
-      this.startSuper(hooks);
+    // Actionable states (consumes buffered input for ultra-responsive combos!)
+    if ((input.justSuper || this.bufferedAction === 'super') && this.superMeter >= 100 && this.isGrounded) {
+      this.bufferedAction = null;
+      this.bufferTimer = 0;
+      this.startSuper(hooks, opponent);
       return;
     }
 
-    if (input.justGrab && this.isGrounded) {
+    if ((input.justGrab || this.bufferedAction === 'grab') && this.isGrounded) {
+      this.bufferedAction = null;
+      this.bufferTimer = 0;
       this.state = 'grab';
       this.stateTimer = 0;
-      this.stateDuration = 0.36;
+      this.stateDuration = 0.34;
       this.attackHitApplied = false;
-      this.vx = 0;
+      this.vx = this.facing * 1.8;
       return;
     }
 
-    if (input.justHeavy) {
+    if (input.justHeavy || this.bufferedAction === 'heavy') {
+      this.bufferedAction = null;
+      this.bufferTimer = 0;
       this.startHeavy(hooks);
       return;
     }
 
-    if (input.justLight) {
+    if (input.justLight || this.bufferedAction === 'light') {
+      this.bufferedAction = null;
+      this.bufferTimer = 0;
       this.startLight(hooks);
       return;
     }
@@ -455,16 +822,33 @@ export class Fighter3D {
     }
 
     const spd = this.cfg.speed * (this.speedBoostTimer > 0 ? 1.35 : 1);
-    if (input.left && !input.right) this.vx = -spd;
-    else if (input.right && !input.left) this.vx = spd;
-    else this.vx = 0;
+    const targetVx = input.left && !input.right ? -spd : input.right && !input.left ? spd : 0;
+    if (this.isGrounded) {
+      const rate = targetVx !== 0 ? GROUND_ACCEL : GROUND_FRICTION;
+      if (Math.abs(targetVx - this.vx) <= rate * dt) this.vx = targetVx;
+      else this.vx += Math.sign(targetVx - this.vx) * rate * dt;
+    } else {
+      // Committed jump arc with responsive air steering
+      if (targetVx !== 0) {
+        const diff = targetVx - this.vx;
+        this.vx += Math.sign(diff) * Math.min(Math.abs(diff), AIR_ACCEL * dt);
+      } else {
+        this.vx *= Math.pow(0.86, dt * 6);
+      }
+    }
 
-    if (input.justJump && this.isGrounded) {
+    if ((input.justJump || this.bufferedAction === 'jump') && this.isGrounded) {
+      this.bufferedAction = null;
+      this.bufferTimer = 0;
       this.vy = JUMP_VEL;
+      // Carry forward dash momentum cleanly into jump!
+      this.vx *= 1.12;
       this.state = 'jump';
+      this.landSquashTimer = 0;
+      hooks.particles.burst(this.x, 0.08, 0.4, 0xe2e8f0, 4, 2.2);
       hooks.audio.playJump();
     } else if (this.isGrounded) {
-      this.state = Math.abs(this.vx) > 0.1 ? 'walk' : 'idle';
+      this.state = Math.abs(this.vx) > 0.25 ? 'walk' : 'idle';
     } else {
       this.state = 'jump';
     }
@@ -475,18 +859,78 @@ export class Fighter3D {
 
   private applyPhysics(dt: number, hooks: GameHooks): void {
     const wasGrounded = this.isGrounded;
+    const prevVy = this.vy;
+
+    // Acceleration-driven spring-damper secondary body lean physics!
+    const accelX = dt > 0.0001 ? (this.vx - this.prevVx) / dt : 0;
+    this.prevVx = this.vx;
+    const targetLean = Math.max(-0.22, Math.min(0.22, -accelX * 0.0038));
+    const springF = (targetLean - this.leanAngle) * 125 - this.leanVel * 14;
+    this.leanVel += springF * dt;
+    this.leanAngle += this.leanVel * dt;
+
+    // Damped spring lag for floating 3D skull/runes following fighter velocity
+    const targetLagX = Math.max(-0.22, Math.min(0.22, -this.vx * 0.022));
+    const targetLagY = Math.max(-0.18, Math.min(0.18, -this.vy * 0.018));
+    this.skullLagVx += ((targetLagX - this.skullLagX) * 68 - this.skullLagVx * 9.5) * dt;
+    this.skullLagVy += ((targetLagY - this.skullLagY) * 68 - this.skullLagVy * 9.5) * dt;
+    this.skullLagX += this.skullLagVx * dt;
+    this.skullLagY += this.skullLagVy * dt;
+
+    // Integrate motion with per-move gravity scale
     this.x += this.vx * dt;
-    this.vy -= GRAVITY * dt;
+    this.vy -= GRAVITY * this.gravityScale * dt;
     this.y += this.vy * dt;
+
+    // Trailing dust puffs when sliding fast across the tiled hostel floor
+    if (this.isGrounded && Math.abs(this.vx) > 3.2 && this.slideDustTimer <= 0 && (this.state === 'hitstun' || this.state === 'ko' || this.state === 'super')) {
+      hooks.particles.burst(this.x - Math.sign(this.vx) * 0.25, 0.06, 0.4, 0xd6d3d1, 2, 1.4);
+      this.slideDustTimer = 0.065;
+    }
+
+    // Ground collision + bounce for launched fighters!
     if (this.y <= 0) {
       this.y = 0;
-      this.vy = 0;
       if (!wasGrounded) {
-        this.landSquashTimer = 0.14;
-        hooks.particles.burst(this.x, 0.08, 0.4, 0xd6d3d1, 5, 2.5);
+        if (this.groundBounceReady && (this.state === 'hitstun' || this.state === 'ko') && prevVy < -6.4) {
+          // Ground bounce! Classic fighting game impact pop
+          this.vy = -prevVy * 0.42;
+          this.vx *= 0.82;
+          this.groundBounceReady = false;
+          this.landSquashTimer = 0.16;
+          this.landSquashStrength = 0.2;
+          hooks.triggerShake(0.16, 0.12);
+          hooks.particles.burst(this.x, 0.1, 0.4, 0xe7e5e4, 8, 3.8);
+          hooks.onFloatingTag(this.x, 0.9, 'BOUNCE!', '#fde68a');
+        } else {
+          this.vy = 0;
+          this.groundBounceReady = false;
+          this.landSquashStrength = Math.min(0.22, Math.max(0.08, Math.abs(prevVy) * 0.018));
+          this.landSquashTimer = 0.14;
+          hooks.particles.burst(this.x, 0.08, 0.4, 0xd6d3d1, Math.abs(prevVy) > 7 ? 7 : 4, 2.5);
+        }
+      } else {
+        this.vy = 0;
       }
     }
-    this.x = Math.max(STAGE_MIN_X, Math.min(STAGE_MAX_X, this.x));
+
+    // Wall collision + wall bounce at hostel room edges!
+    if (this.x <= STAGE_MIN_X || this.x >= STAGE_MAX_X) {
+      const hitWallRight = this.x >= STAGE_MAX_X;
+      this.x = hitWallRight ? STAGE_MAX_X : STAGE_MIN_X;
+      if (this.wallBounceReady && this.state === 'hitstun' && Math.abs(this.vx) > 4.2) {
+        this.vx = -this.vx * 0.56;
+        this.vy = Math.max(this.vy, 3.8);
+        this.wallBounceReady = false;
+        this.groundBounceReady = true;
+        hooks.triggerShake(0.2, 0.14);
+        hooks.particles.burst(this.x, this.y + 1.0, 0.4, 0xfef08a, 9, 4.2);
+        hooks.onFloatingTag(this.x, this.y + 1.8, 'WALL!', '#facc15');
+      } else {
+        this.vx = 0;
+      }
+    }
+
     this.group.position.set(this.x, this.y, 0.4);
 
     const s = Math.max(0.35, 1 - this.y / 3.5);
@@ -511,7 +955,374 @@ export class Fighter3D {
     return c; // Snappy linear for Atul & Arjun
   }
 
+  private setBoneTarget(
+    name: string,
+    pitchX: number,
+    yawY: number,
+    rollZ: number,
+    speed: number,
+    dt: number
+  ): void {
+    const entry = this.glbBones.get(name);
+    if (!entry) return;
+    const t = Math.min(1, dt * speed);
+    entry.curPitch += (pitchX - entry.curPitch) * t;
+    entry.curYaw += (yawY - entry.curYaw) * t;
+    entry.curRoll += (rollZ - entry.curRoll) * t;
+
+    // Convert clean model-space Euler (pitchX forward/back, yawY twist, rollZ side) into bone's local rest space!
+    // In glTF (+Y Up, front +Z): pitchX < 0 lifts a hanging arm/leg FORWARD toward +Z; pitchX > 0 bends a knee BACKWARD!
+    this.tmpEuler.set(entry.curPitch, entry.curYaw, entry.curRoll, 'YXZ');
+    this.tmpQuat.setFromEuler(this.tmpEuler);
+    this.tmpDeltaQ.copy(entry.restWorldInvQ).multiply(this.tmpQuat).multiply(entry.restWorldQ);
+    entry.bone.quaternion.copy(entry.restLocalQ).multiply(this.tmpDeltaQ);
+  }
+
+  private animateGLB(): void {
+    const root = this.glbRoot;
+    if (!root) return;
+    const dt = this.glbLastDt;
+
+    this.shieldMesh.visible = this.state === 'block';
+    this.shieldMesh.position.x = this.facing * 0.48;
+
+    // 3/4 combat turn: angled toward opponent (+X/-X) while slightly facing camera (+Z)
+    const baseYaw = this.facing === 1 ? Math.PI * 0.36 : -Math.PI * 0.36;
+    let scaleX = 1;
+    let scaleY = 1;
+    let scaleZ = 1;
+    let rotX = 0;
+    let rotY = baseYaw;
+    let rotZ = 0;
+    let offsetX = 0;
+    let offsetY = 0;
+    let hipDropY = 0;
+
+    const prog = this.stateDuration > 0 ? Math.min(1, this.stateTimer / this.stateDuration) : 0;
+    const speedRatio = Math.min(1.4, Math.abs(this.vx) / Math.max(1, this.cfg.speed));
+    const isAtul = this.id === 'atul';
+    const isArjun = this.id === 'arjun';
+
+    // Default athletic fighting guard targets (model-space radians)
+    let spineP = isArjun ? 0.14 : 0.06, spineY = 0, spineR = 0;
+    let chestP = isArjun ? 0.08 : 0.04, chestY = isArjun ? -0.22 : -0.14, chestR = 0;
+    let headP = -0.08, headY = isArjun ? 0.22 : 0.14, headR = 0;
+
+    // Right arm (Arjun: tight chin-level boxer guard; Atul: Bhala forward; Souvik: mystic guard)
+    let uaRP = isAtul ? -0.45 : isArjun ? -0.82 : -0.58, uaRY = isArjun ? 0.22 : 0.12, uaRR = isAtul ? -0.14 : -0.12;
+    let faRP = isAtul ? -0.35 : isArjun ? -1.42 : -0.95, faRY = 0, faRR = 0;
+    let haRP = isAtul ? 0.18 : 0, haRY = 0, haRR = 0;
+
+    // Left arm (high boxer guard)
+    let uaLP = isArjun ? -0.92 : -0.68, uaLY = isArjun ? -0.24 : -0.15, uaLR = 0.14;
+    let faLP = isArjun ? -1.48 : -1.05, faLY = 0, faLR = 0;
+
+    // Athletic staggered stance legs (subtle knee flex — never frozen straight!)
+    let thRP = -0.18, thRR = -0.04, shRP = 0.24, ftRP = -0.06;
+    let thLP = 0.16, thLR = 0.04, shLP = 0.18, ftLP = -0.12;
+    let blendSpeed = 14;
+
+    if (this.state === 'ko') {
+      // Fall cleanly BACKWARD away from the strike!
+      rotZ = this.facing * (Math.PI / 2);
+      offsetY = 0.22;
+      offsetX = -this.facing * 0.45;
+      chestP = -0.25;
+      uaRP = -0.8; uaRR = -0.6; uaLP = -0.7; uaLR = 0.6;
+      thRP = -0.3; shRP = 0.45; thLP = 0.25; shLP = 0.2;
+      blendSpeed = 10;
+    } else if (this.state === 'crouch') {
+      hipDropY = -0.26;
+      spineP = 0.34; chestP = 0.18; headP = -0.28;
+      thRP = -0.78; shRP = 1.15; ftRP = -0.32;
+      thLP = -0.58; shLP = 1.02; ftLP = -0.35;
+      uaRP = isAtul ? -0.62 : -0.78; faRP = -1.05;
+      uaLP = -0.85; faLP = -1.18;
+      blendSpeed = 18;
+    } else if (this.state === 'block') {
+      hipDropY = -0.10;
+      spineP = 0.22; chestP = 0.16; headP = -0.15;
+      uaRP = -1.05; uaRY = 0.35; faRP = -1.25;
+      uaLP = -1.12; uaLY = -0.35; faLP = -1.32;
+      thRP = -0.28; shRP = 0.42; thLP = 0.32; shLP = 0.26;
+      blendSpeed = 24;
+    } else if (this.state === 'hitstun') {
+      const stunLeft = Math.max(0, 1 - this.stateTimer / Math.max(0.1, this.stateDuration));
+      rotZ = this.facing * (0.20 * stunLeft + 0.05);
+      offsetX = Math.sin(this.animTime * 85) * 0.08 * stunLeft;
+      spineP = -0.28 * stunLeft;
+      chestP = -0.32 * stunLeft;
+      headP = -0.45 * stunLeft;
+      uaRP = -0.35; uaRR = -0.55 * stunLeft;
+      uaLP = -0.45; uaLR = 0.55 * stunLeft;
+      thRP = -0.22; shRP = 0.35; thLP = 0.28; shLP = 0.32;
+      blendSpeed = 26;
+    } else if (this.state === 'light') {
+      blendSpeed = 24;
+      if (prog < 0.26) {
+        // Crisp wind-up coil
+        const e = this.easePhase(prog / 0.26);
+        chestY = -0.42 * e;
+        spineP = 0.12 * e;
+        uaRP = isAtul ? -0.15 : -0.25; faRP = -1.35;
+        haRP = isAtul ? 0.55 : 0;
+        uaLP = isArjun ? -1.42 * e : -0.78; faLP = isArjun ? -0.10 : -1.15;
+        thRP = 0.18; thLP = -0.24; shLP = 0.28;
+      } else if (prog < 0.68) {
+        // Explosive snap jab-cross / Bhala straight spear thrust!
+        const e = this.easePhase((prog - 0.26) / 0.42);
+        chestY = 0.45 * e;
+        spineP = 0.22 * e;
+        offsetX = this.facing * (isAtul ? 0.24 : isArjun ? 0.22 : 0.18) * e;
+        if (isAtul) {
+          uaRP = -1.28 * e; faRP = -0.15; haRP = 0.92 * e; // Spears straight horizontally forward!
+        } else if (isArjun) {
+          uaRP = -1.52 * e; faRP = -0.04; // Snappy straight boxing cross!
+          uaLP = -0.68; faLP = -1.52;
+        } else {
+          uaRP = -1.42 * e; faRP = -0.08; // Crisp forward jab extension!
+        }
+        if (!isArjun) { uaLP = -0.28; faLP = -1.18; }
+        thLP = -0.38 * e; shLP = 0.34;
+        thRP = 0.28 * e; shRP = 0.16;
+      } else {
+        // Smooth recovery back into guard
+        const rec = 1 - this.easePhase((prog - 0.68) / 0.32);
+        chestY = 0.28 * rec;
+        uaRP = -0.58 - 0.65 * rec;
+        faRP = -0.95 + 0.65 * rec;
+      }
+    } else if (this.state === 'heavy' || this.state === 'grab') {
+      blendSpeed = 20;
+      if (prog < 0.30) {
+        const e = this.easePhase(prog / 0.30);
+        hipDropY = -0.08 * e;
+        chestY = -0.58 * e;
+        spineP = -0.12 * e;
+        if (isAtul) {
+          uaRP = -0.22; uaRR = -0.68 * e; faRP = -0.35; haRP = 0.45;
+        } else {
+          uaRP = -0.35; uaRR = -0.45 * e; faRP = -1.15;
+          uaLP = -0.35; uaLR = 0.45 * e; faLP = -1.15;
+        }
+        thRP = 0.24; shRP = 0.28; thLP = -0.32; shLP = 0.38;
+      } else if (prog < 0.72) {
+        const e = this.easePhase((prog - 0.30) / 0.42);
+        hipDropY = -0.12 * e;
+        chestY = 0.56 * e;
+        spineP = 0.26 * e;
+        offsetX = this.facing * 0.26 * e;
+        if (isAtul) {
+          // Wide horizontal sweeping Bhala slash!
+          uaRP = -1.18; uaRR = 0.48 * e; faRP = -0.12; haRP = 1.05 * e;
+        } else if (isArjun) {
+          // Wide bare-knuckle boxing hook with massive hip/shoulder torque!
+          uaRP = -1.32; uaRR = 0.55 * e; faRP = -0.88;
+          uaLP = -0.82; faLP = -1.48;
+          chestY = 0.72 * e;
+        } else {
+          // Powerful double-arm hex blast thrust!
+          uaRP = -1.45 * e; faRP = -0.12;
+          uaLP = -1.35 * e; faLP = -0.12;
+        }
+        thLP = -0.48 * e; shLP = 0.44;
+        thRP = 0.36 * e; shRP = 0.14;
+      } else {
+        const rec = 1 - this.easePhase((prog - 0.72) / 0.28);
+        chestY = 0.32 * rec;
+        uaRP = -0.55 - 0.65 * rec;
+        faRP = -0.85 + 0.55 * rec;
+      }
+    } else if (this.state === 'super') {
+      blendSpeed = 18;
+      if (isAtul) {
+        // Atul's Bhala Impale: deep crouch coil -> blistering forward full-body lunge!
+        if (prog < 0.22) {
+          const e = this.easePhase(prog / 0.22);
+          hipDropY = -0.24 * e;
+          spineP = 0.32 * e; chestY = -0.45 * e;
+          uaRP = -0.18; faRP = -1.15; haRP = 0.95 * e;
+          thRP = 0.34; shRP = 0.65; thLP = -0.58; shLP = 0.85;
+          rotY = this.facing === 1 ? Math.PI * 0.20 : -Math.PI * 0.20;
+        } else if (prog < 0.68) {
+          hipDropY = -0.14;
+          spineP = 0.36; chestY = 0.42;
+          uaRP = -1.46; faRP = -0.04; haRP = 1.32; // Full spear thrust straight forward!
+          uaLP = 0.32; faLP = -0.45;
+          thLP = -0.68; shLP = 0.52;
+          thRP = 0.58; shRP = 0.12;
+          offsetX = this.facing * 0.34;
+        } else {
+          const rec = 1 - this.easePhase((prog - 0.68) / 0.32);
+          chestY = 0.25 * rec;
+          uaRP = -0.6 - 0.7 * rec; faRP = -0.5 + 0.4 * rec;
+        }
+      } else if (isArjun) {
+        // Arjun's Champion Flurry: blistering 5-hit alternating boxing barrage -> leaping skyward UPPERCUT!
+        if (prog < 0.72) {
+          const punchCycle = Math.sin(this.animTime * 46);
+          hipDropY = -0.10 + Math.abs(punchCycle) * 0.05;
+          chestY = punchCycle * 0.52;
+          spineP = 0.26;
+          uaRP = punchCycle > 0 ? -1.55 : -0.62;
+          faRP = punchCycle > 0 ? -0.06 : -1.42;
+          uaLP = punchCycle <= 0 ? -1.55 : -0.62;
+          faLP = punchCycle <= 0 ? -0.06 : -1.42;
+          thLP = -0.38; shLP = 0.36;
+          thRP = 0.32; shRP = 0.22;
+          offsetX = this.facing * 0.24;
+        } else {
+          // Soaring finishing uppercut!
+          spineP = -0.22; chestP = -0.18; chestY = 0.65;
+          uaRP = -2.25; faRP = -0.65;
+          uaLP = -0.45; faLP = -1.42;
+          thRP = -0.55; shRP = 0.62;
+          thLP = 0.42; shLP = 0.18;
+          offsetY = 0.18;
+        }
+      } else {
+        // Souvik's Black Magic Curse: hands skyward chest-arch -> violent downward slam!
+        if (prog < 0.44) {
+          const e = this.easePhase(prog / 0.44);
+          rotY = this.facing === 1 ? Math.PI * 0.16 : -Math.PI * 0.16;
+          spineP = -0.24 * e; chestP = -0.18 * e; headP = -0.25 * e;
+          uaRP = -2.45 * e; uaRR = -0.35 * e; faRP = -0.18;
+          uaLP = -2.38 * e; uaLR = 0.35 * e; faLP = -0.18;
+          thRP = -0.26; thLP = 0.28; shRP = 0.22; shLP = 0.22;
+        } else {
+          const e = this.easePhase((prog - 0.44) / 0.56);
+          spineP = 0.34 * (1 - e * 0.25); chestP = 0.22; headP = 0.18;
+          uaRP = -0.95; faRP = -0.25;
+          uaLP = -0.95; faLP = -0.25;
+          hipDropY = -0.14;
+          thRP = -0.42; shRP = 0.48; thLP = 0.32; shLP = 0.32;
+        }
+      }
+    } else if (this.state === 'jump') {
+      // Dynamic aerial knee-tuck & raised balance arms!
+      const rise = Math.max(-1, Math.min(1, this.vy / 8.0));
+      spineP = rise > 0 ? -0.08 : 0.16;
+      thRP = -0.78; shRP = 0.96; ftRP = 0.24;
+      thLP = 0.32; shLP = 0.58; ftLP = 0.18;
+      uaRP = isAtul ? -0.75 : -1.25; faRP = -0.65;
+      uaLP = -1.18; faLP = -0.75;
+      blendSpeed = 16;
+    } else if (this.state === 'walk') {
+      // Real alternating leg stride + knee flexion + hip bob + arm pump!
+      const stride = this.animTime * (9.5 + speedRatio * 2.8);
+      const s = Math.sin(stride);
+      const c = Math.cos(stride);
+      hipDropY = Math.abs(c) * 0.055 - 0.03;
+      spineP = 0.14;
+      chestY = -s * 0.18;
+      headY = s * 0.14;
+      // Alternating legs with natural rear-ward knee bend during swing!
+      thRP = s * 0.52 * speedRatio;
+      shRP = Math.max(0.08, -c * 0.58 + 0.22) * speedRatio;
+      ftRP = -thRP * 0.35;
+      thLP = -s * 0.52 * speedRatio;
+      shLP = Math.max(0.08, c * 0.58 + 0.22) * speedRatio;
+      ftLP = -thLP * 0.35;
+      // Opposite arm swing (Atul steadies his Bhala cleanly forward!)
+      if (isAtul) {
+        uaRP = -0.52 + s * 0.14; faRP = -0.45; haRP = 0.22;
+      } else {
+        uaRP = -0.48 - s * 0.42 * speedRatio; faRP = -0.82;
+      }
+      uaLP = -0.48 + s * 0.42 * speedRatio; faLP = -0.82;
+      blendSpeed = 18;
+    } else {
+      // Live breathing fighting idle stance!
+      const breath = Math.sin(this.animTime * 3.4);
+      hipDropY = breath * 0.018;
+      chestP = 0.04 + breath * 0.025;
+      uaRP = (isAtul ? -0.45 : -0.58) + breath * 0.04;
+      uaLP = -0.68 - breath * 0.04;
+      rotY = baseYaw + Math.sin(this.animTime * 1.4) * 0.04;
+    }
+
+    if (this.landSquashTimer > 0) {
+      const sq = this.landSquashStrength;
+      hipDropY -= sq * 0.65;
+      scaleY *= 1 - sq * 0.45;
+      scaleX *= 1 + sq * 0.25;
+      scaleZ *= 1 + sq * 0.25;
+      thRP -= sq * 1.1; shRP += sq * 1.8;
+      thLP -= sq * 1.0; shLP += sq * 1.6;
+    }
+
+    // Apply all 16 bone rotations smoothly via model-space rest conversion!
+    if (this.glbBones.size > 0) {
+      const hips = this.glbBones.get('Hips');
+      if (hips) {
+        hips.bone.position.y = hips.restLocalPos.y + (hipDropY * 0.52);
+      }
+      this.setBoneTarget('Spine', spineP, spineY, spineR, blendSpeed, dt);
+      this.setBoneTarget('Chest', chestP, chestY, chestR, blendSpeed, dt);
+      this.setBoneTarget('Head', headP, headY, headR, blendSpeed, dt);
+
+      this.setBoneTarget('UpperArm_R', uaRP, uaRY, uaRR, blendSpeed, dt);
+      this.setBoneTarget('Forearm_R', faRP, faRY, faRR, blendSpeed, dt);
+      this.setBoneTarget('Hand_R', haRP, haRY, haRR, blendSpeed, dt);
+
+      this.setBoneTarget('UpperArm_L', uaLP, uaLY, uaLR, blendSpeed, dt);
+      this.setBoneTarget('Forearm_L', faLP, faLY, faLR, blendSpeed, dt);
+
+      this.setBoneTarget('Thigh_R', thRP, 0, thRR, blendSpeed, dt);
+      this.setBoneTarget('Shin_R', shRP, 0, 0, blendSpeed, dt);
+      this.setBoneTarget('Foot_R', ftRP, 0, 0, blendSpeed, dt);
+
+      this.setBoneTarget('Thigh_L', thLP, 0, thLR, blendSpeed, dt);
+      this.setBoneTarget('Shin_L', shLP, 0, 0, blendSpeed, dt);
+      this.setBoneTarget('Foot_L', ftLP, 0, 0, blendSpeed, dt);
+    }
+
+    root.position.set(offsetX, offsetY, 0);
+    root.rotation.set(rotX, rotY, rotZ + this.leanAngle);
+    root.scale.set(scaleX, scaleY, scaleZ);
+
+    // Animate Souvik's floating 3D purple skull & runes tracking his REAL rigged right hand + spring lag!
+    if (this.glbSkullParts.length > 0 && this.glbModelRef && this.glbHandBone) {
+      this.glbModelRef.updateMatrixWorld(true);
+      this.glbHandBone.getWorldPosition(this.tmpHandWorld);
+      this.glbModelRef.worldToLocal(this.tmpHandWorld);
+      const skullBase = this.glbSkullParts[0].basePos;
+      for (const part of this.glbSkullParts) {
+        const bob = Math.sin(this.animTime * 4.2 + (part.isRune ? part.idx * 1.4 : 0)) * (part.isRune ? 0.032 : 0.045);
+        const lagMul = part.isRune ? 1.35 : 1.0;
+        const rel = this.tmpSkullTarget.copy(part.basePos).sub(skullBase);
+        part.obj.position.set(
+          this.tmpHandWorld.x + rel.x + this.skullLagX * lagMul + 0.14,
+          this.tmpHandWorld.y + rel.y + bob + this.skullLagY * lagMul + 0.18,
+          this.tmpHandWorld.z + rel.z + 0.16
+        );
+        part.obj.rotation.copy(part.baseRot);
+        if (part.isRune) part.obj.rotation.y += this.animTime * (1.8 + part.idx * 0.35);
+
+        if (this.state === 'light' || this.state === 'heavy') {
+          const thrust = prog < 0.26 ? -0.06 : prog < 0.68 ? 0.42 : 0.12;
+          part.obj.position.z += thrust;
+        } else if (this.state === 'super') {
+          if (prog < 0.44) {
+            const a = prog * 18;
+            part.obj.position.y += 0.45;
+            part.obj.position.x += Math.cos(a) * 0.18;
+            part.obj.position.z += 0.15 + Math.sin(a) * 0.12;
+            part.obj.rotation.y += a;
+          } else {
+            part.obj.position.z += 0.52;
+          }
+        }
+      }
+    }
+  }
+
   private animateBillboard(): void {
+    if (this.glbRoot) {
+      this.animateGLB();
+      return;
+    }
+
     // Pose swap texture across all 6 optional pose PNGs
     if (this.cutouts) {
       let tex = this.cutouts.idle;
@@ -537,14 +1348,16 @@ export class Fighter3D {
     this.shieldMesh.position.x = this.facing * 0.42;
 
     if (this.state === 'ko') {
-      rotZ = -this.facing * (Math.PI / 2);
+      rotZ = this.facing * (Math.PI / 2); // Fall cleanly backward away from hit
       offsetY = 0.38;
     } else if (this.state === 'crouch') {
       scaleY = 0.72;
       scaleX = 1.1;
       offsetY = 0.75;
     } else if (this.state === 'hitstun') {
-      rotZ = this.facing * 0.22;
+      const stunLeft = Math.max(0, 1 - this.stateTimer / Math.max(0.1, this.stateDuration));
+      rotZ = this.facing * (0.24 * stunLeft + 0.06);
+      offsetX = Math.sin(this.animTime * 85) * 0.09 * stunLeft;
       offsetY = 1.04 + Math.sin(this.animTime * 28) * 0.04;
     } else if (this.state === 'light' || this.state === 'heavy' || this.state === 'grab') {
       const prog = this.stateDuration > 0 ? this.stateTimer / this.stateDuration : 0.5;
@@ -636,13 +1449,14 @@ export class Fighter3D {
     }
 
     if (this.landSquashTimer > 0) {
-      scaleY *= 0.84;
-      scaleX *= 1.14;
-      offsetY *= 0.86;
+      const sq = this.landSquashStrength;
+      scaleY *= 1 - sq;
+      scaleX *= 1 + sq * 0.72;
+      offsetY *= 1 - sq * 0.75;
     }
 
     this.spriteMesh.scale.set(this.facing * scaleX, scaleY, 1);
-    this.spriteMesh.rotation.set(0, rotY, rotZ);
+    this.spriteMesh.rotation.set(0, rotY, rotZ + this.leanAngle * 0.85);
     this.spriteMesh.position.set(offsetX, offsetY, 0);
 
     this.animatePropRig(offsetX, offsetY);
@@ -757,10 +1571,23 @@ export class Fighter3D {
     this.stateTimer = 0;
     this.stateDuration = this.id === 'arjun' ? 0.22 : 0.28;
     this.attackHitApplied = false;
-    this.vx *= 0.2;
-    if (this.id === 'atul') hooks.audio.playSpearWhoosh();
-    else if (this.id === 'saptak') hooks.audio.playBatCrack();
-    else if (this.id === 'anshu') hooks.audio.playFootballKick();
+    // Per-fighter forward step / snap impulse on Light attack
+    if (this.id === 'atul') {
+      this.vx = this.facing * 2.8;
+      hooks.audio.playSpearWhoosh();
+    } else if (this.id === 'arjun') {
+      this.vx = this.facing * 2.6;
+    } else if (this.id === 'saptak') {
+      this.vx = this.facing * 2.4;
+      hooks.audio.playBatCrack();
+    } else if (this.id === 'anshu') {
+      this.vx = this.facing * 2.2;
+      hooks.audio.playFootballKick();
+    } else if (this.id === 'rakshit') {
+      this.vx = this.facing * 3.1; // Door slam forward barge
+    } else {
+      this.vx = this.facing * 1.4;
+    }
   }
 
   private startHeavy(hooks: GameHooks): void {
@@ -768,23 +1595,39 @@ export class Fighter3D {
     this.stateTimer = 0;
     this.stateDuration = 0.45;
     this.attackHitApplied = false;
-    this.vx = 0;
-    if (this.id === 'souvik') hooks.audio.playHexHum();
-    else if (this.id === 'atul') hooks.audio.playSpearWhoosh();
-    else if (this.id === 'saptak') hooks.audio.playBatCrack();
-    else if (this.id === 'anshu') {
+    // Per-fighter heavy attack physics: recoil, lunge, or airborne flip!
+    if (this.id === 'souvik') {
+      this.vx = -this.facing * 1.6; // Mystical hex cast recoil
+      hooks.audio.playHexHum();
+    } else if (this.id === 'atul') {
+      this.vx = this.facing * 4.2; // Forward sweeping spear lunge
+      hooks.audio.playSpearWhoosh();
+    } else if (this.id === 'arjun') {
+      this.vx = this.facing * 4.6; // Driving bare-knuckle hook
+    } else if (this.id === 'saptak') {
+      this.vx = -this.facing * 1.5; // Bouncer hop-back follow-through
+      if (this.isGrounded) this.vy = 2.8;
+      hooks.audio.playBatCrack();
+    } else if (this.id === 'anshu') {
       if (this.isGrounded) {
-        this.vy = 5.6;
-        this.vx = this.facing * 3.4;
+        this.vy = 6.8; // High airborne bicycle-kick arc!
+        this.vx = this.facing * 4.2;
       }
       hooks.audio.playFootballKick();
     } else if (this.id === 'rakshit') {
+      this.vx = -this.facing * 2.4; // Real pressurized water-jet recoil pushback!
       hooks.audio.playJetSpray(0.26);
     }
   }
 
   private updateAttackState(dt: number, opponent: Fighter3D, hooks: GameHooks): void {
     this.stateTimer += dt;
+    // Apply ground deceleration during attack follow-through so lunges feel weighty & planted
+    if (this.isGrounded) {
+      const decel = 16;
+      if (Math.abs(this.vx) <= decel * dt) this.vx = 0;
+      else this.vx -= Math.sign(this.vx) * decel * dt;
+    }
     if (!this.attackHitApplied && this.stateTimer / this.stateDuration >= 0.35) {
       this.attackHitApplied = true;
 
@@ -845,20 +1688,43 @@ export class Fighter3D {
     const geo =
       type === 'jet_spray'
         ? new THREE.BoxGeometry(1.1, 0.2, 0.2)
-        : new THREE.SphereGeometry(radius, 10, 10);
-    const mesh = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ color }));
+        : new THREE.SphereGeometry(radius, 12, 12);
+    const mesh = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ color: type === 'jet_spray' ? 0xffffff : color }));
+
+    // Glowing additive halo shell so projectiles pop brightly
+    const haloGeo =
+      type === 'jet_spray'
+        ? new THREE.BoxGeometry(1.28, 0.34, 0.34)
+        : new THREE.SphereGeometry(radius * 1.55, 12, 12);
+    const halo = new THREE.Mesh(
+      haloGeo,
+      new THREE.MeshBasicMaterial({
+        color,
+        transparent: true,
+        opacity: isSuper ? 0.55 : 0.38,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      })
+    );
+    mesh.add(halo);
+
     mesh.position.set(x, y, 0.4);
     this.scene.add(mesh);
     return { mesh, owner: this, type, vx, vy, gravity, bounces, radius, dmg, knockback, isHeavy, isSuper, color };
   }
 
-  applyHit(opponent: Fighter3D, hooks: GameHooks, dmg: number, knockbackX: number, hitstun: number, isHeavy: boolean, bypassBlock: boolean): void {
-    if (opponent.state === 'ko') return;
+  applyHit(opponent: Fighter3D, hooks: GameHooks, dmg: number, knockbackX: number, hitstun: number, isHeavy: boolean, bypassBlock: boolean, knockbackY = 0): void {
+    if (opponent.state === 'ko' || opponent.invincible) return;
     const blocked = !bypassBlock && opponent.state === 'block';
     const finalDmg = blocked ? Math.max(1, Math.round(dmg * 0.3)) : dmg;
 
     opponent.hp = Math.max(0, opponent.hp - finalDmg);
-    opponent.vx = blocked ? knockbackX * 0.35 : knockbackX;
+    opponent.vx = blocked ? knockbackX * 0.38 : knockbackX;
+    if (!blocked && (isHeavy || bypassBlock || knockbackY > 0)) {
+      opponent.vy = Math.max(opponent.vy, knockbackY > 0 ? knockbackY : isHeavy ? 3.6 : 4.2);
+      opponent.groundBounceReady = isHeavy || bypassBlock;
+      opponent.wallBounceReady = isHeavy || bypassBlock;
+    }
     opponent.hitWhiteFrames = 2;
 
     if (!blocked) {
@@ -870,11 +1736,16 @@ export class Fighter3D {
         hooks.audio.playBigHitMeme();
         hooks.triggerHitStop(0.045);
         hooks.triggerShake(0.22, 0.16);
+        hooks.onImpactFlash(this.cfg.cssColor, false);
       } else {
         hooks.audio.playLightHit();
         hooks.triggerShake(0.09, 0.08);
       }
-      hooks.particles.burst(opponent.x, 1.1, 0.4, this.cfg.color, isHeavy ? 14 : 7, 4.5);
+      const dirX = Math.sign(knockbackX) || this.facing;
+      const impactX = (this.x + opponent.x) * 0.5;
+      hooks.particles.spawnHitEffect(impactX, opponent.y + 1.15, 0.4, this.cfg.color, dirX, isHeavy, false);
+      // Custom physics: tumbling 3D impact debris bouncing off hostel floor & walls!
+      hooks.physics.spawnImpactDebris(impactX, opponent.y + 1.15, dirX, this.cfg.color, isHeavy ? 6 : 3, isHeavy ? 6.8 : 4.2);
       this.displayCombo++;
       this.comboWindow = 1.5;
       const moveLabel = bypassBlock ? 'GRAB SLAM!' : isHeavy ? `${this.cfg.heavyName.toUpperCase()}!` : `${this.cfg.lightName.toUpperCase()}!`;
@@ -884,7 +1755,8 @@ export class Fighter3D {
       }
     } else {
       hooks.audio.playBlock();
-      hooks.particles.burst(opponent.x, 1.1, 0.4, 0xe2e8f0, 6, 3.0);
+      const dirX = Math.sign(knockbackX) || this.facing;
+      hooks.particles.spawnBlockEffect(opponent.x - dirX * 0.35, opponent.y + 1.15, 0.4, dirX);
       hooks.onFloatingTag(opponent.x, opponent.y + 1.9, 'BLOCKED!', '#93c5fd');
       hooks.onNews(`${opponent.cfg.shortName} BLOCKS ${this.cfg.shortName}'s attack!`);
     }
@@ -906,14 +1778,17 @@ export class Fighter3D {
     }
   }
 
-  private startSuper(hooks: GameHooks): void {
+  private startSuper(hooks: GameHooks, opponent: Fighter3D): void {
     this.superMeter = 0;
     this.state = 'super';
     this.stateTimer = 0;
     this.superPhase = 0;
     this.superHitsDone = 0;
     this.vx = 0;
+    this.invincible = true;
     this.stateDuration = this.id === 'rakshit' ? 1.35 : 0.95;
+    opponent.freezeForSuper(this.stateDuration);
+    hooks.onSuperStart(this, this.stateDuration);
     hooks.triggerSuperCue(this);
     hooks.audio.playSuperCue(this.id);
 
@@ -936,6 +1811,13 @@ export class Fighter3D {
     this.clearVFX();
 
     if (this.id === 'souvik') {
+      // Mystical levitation rise while casting Black Magic Curse!
+      if (this.stateTimer < 0.45) {
+        this.gravityScale = 0.25;
+        this.vy = Math.max(this.vy, 1.8);
+      } else {
+        this.gravityScale = 1.15;
+      }
       const ring = new THREE.Mesh(
         new THREE.RingGeometry(0.6, 0.85, 16),
         new THREE.MeshBasicMaterial({ color: 0xc084fc, side: THREE.DoubleSide })
@@ -953,39 +1835,43 @@ export class Fighter3D {
         this.vfxGroup.add(pillar);
         if (this.superPhase === 0) {
           this.superPhase = 1;
-          this.applySuperDmg(opponent, hooks, this.cfg.superDmg, 4.5 * this.facing);
+          this.applySuperDmg(opponent, hooks, this.cfg.superDmg, 6.2 * this.facing, 6.8);
         }
       }
     } else if (this.id === 'atul') {
       if (this.stateTimer >= 0.2 && this.stateTimer <= 0.65) {
-        this.vx = this.facing * 13;
-        if (this.superPhase === 0 && Math.abs(opponent.x - this.x) < 1.9) {
+        this.vx = this.facing * 14.5;
+        this.gravityScale = 0.4;
+        if (this.superPhase === 0 && Math.abs(opponent.x - this.x) < 1.95) {
           this.superPhase = 1;
-          this.applySuperDmg(opponent, hooks, this.cfg.superDmg, 7.5 * this.facing);
+          this.applySuperDmg(opponent, hooks, this.cfg.superDmg, 9.8 * this.facing, 5.2);
         }
       } else {
-        this.vx = 0;
+        this.vx *= 0.82;
       }
     } else if (this.id === 'arjun') {
       const hitTimes = [0.16, 0.3, 0.44, 0.58, 0.76];
       if (this.superHitsDone < hitTimes.length && this.stateTimer >= hitTimes[this.superHitsDone]) {
-        this.vx = this.facing * 2.5;
+        this.vx = this.facing * (this.superHitsDone === 4 ? 3.8 : 2.8);
         const isFinal = this.superHitsDone === 4;
         this.superHitsDone++;
-        if (isFinal && this.isGrounded) this.vy = 5.2;
+        if (isFinal && this.isGrounded) this.vy = 6.8;
         if (Math.abs(opponent.x - this.x) < 2.2) {
-          this.applySuperDmg(opponent, hooks, isFinal ? 16 : 7, (isFinal ? 7 : 1.2) * this.facing);
+          this.applySuperDmg(opponent, hooks, isFinal ? 16 : 7, (isFinal ? 8.2 : 1.6) * this.facing, isFinal ? 7.6 : 1.6);
         }
       }
     } else if (this.id === 'saptak') {
       if (this.superPhase === 0 && this.stateTimer >= 0.28) {
         this.superPhase = 1;
-        hooks.spawnProjectile(this.makeProj('helicopter_six', this.x + this.facing * 0.7, 1.1, this.facing * 14, 0, 0, false, 0.24, this.cfg.superDmg, 6.5, false, true, 0xfacc15));
+        this.vx = -this.facing * 2.2; // Swing recoil
+        hooks.spawnProjectile(this.makeProj('helicopter_six', this.x + this.facing * 0.7, 1.1, this.facing * 14.5, 0.8, 0, false, 0.24, this.cfg.superDmg, 8.2, false, true, 0xfacc15));
       }
     } else if (this.id === 'anshu') {
       if (this.superPhase === 0 && this.stateTimer >= 0.32) {
         this.superPhase = 1;
-        hooks.spawnProjectile(this.makeProj('top_bins_rocket', this.x + this.facing * 0.7, 0.9, this.facing * 15, 0, 0, false, 0.28, this.cfg.superDmg, 7.0, false, true, 0xfb923c));
+        this.vx = -this.facing * 3.4; // Cannon kick recoil!
+        if (this.isGrounded) this.vy = 3.2;
+        hooks.spawnProjectile(this.makeProj('top_bins_rocket', this.x + this.facing * 0.7, 0.9, this.facing * 15.5, 0, 0, false, 0.28, this.cfg.superDmg, 8.8, false, true, 0xfb923c));
       }
     } else if (this.id === 'rakshit') {
       if (this.stateTimer < 0.78) {
@@ -1000,9 +1886,11 @@ export class Fighter3D {
       if (this.superPhase === 0 && this.stateTimer >= 0.25) {
         this.superPhase = 1;
         hooks.audio.playJetSpray(0.55, true);
-        if (Math.abs(opponent.x - this.x) < 6.0) this.applySuperDmg(opponent, hooks, 22, 4.5 * this.facing);
+        if (Math.abs(opponent.x - this.x) < 6.0) this.applySuperDmg(opponent, hooks, 22, 6.4 * this.facing, 2.8);
       }
       if (this.superPhase === 1) {
+        // Continuous turbo jet-spray recoil pushback on Rakshit!
+        this.vx = -this.facing * 1.9;
         const beam = new THREE.Mesh(
           new THREE.BoxGeometry(5.5, 0.45, 0.45),
           new THREE.MeshBasicMaterial({ color: 0x67e8f9 })
@@ -1014,7 +1902,7 @@ export class Fighter3D {
         this.superPhase = 2;
         hooks.audio.playFlushWave();
         hooks.particles.spawnFloorMark(opponent.x, 0.4, 0x38bdf8, 1.9);
-        if (Math.abs(opponent.x - this.x) < 7.5) this.applySuperDmg(opponent, hooks, 23, 7.2 * this.facing);
+        if (Math.abs(opponent.x - this.x) < 7.5) this.applySuperDmg(opponent, hooks, 23, 9.6 * this.facing, 6.2);
       }
       if (this.superPhase === 2) {
         const prog = (this.stateTimer - 0.78) / 0.57;
@@ -1030,6 +1918,8 @@ export class Fighter3D {
 
     if (this.stateTimer >= this.stateDuration) {
       this.clearVFX();
+      this.invincible = false;
+      opponent.clearFreeze();
       hooks.setArenaDim(false);
       this.state = 'idle';
       this.stateTimer = 0;
@@ -1043,11 +1933,15 @@ export class Fighter3D {
     }
   }
 
-  applySuperDmg(opponent: Fighter3D, hooks: GameHooks, dmg: number, knockbackX: number): void {
-    if (opponent.state === 'ko') return;
+  applySuperDmg(opponent: Fighter3D, hooks: GameHooks, dmg: number, knockbackX: number, knockbackY = 5.4): void {
+    if (opponent.state === 'ko' || opponent.invincible) return;
+    opponent.clearFreeze();
     const finalDmg = opponent.state === 'block' ? Math.round(dmg * 0.75) : dmg;
     opponent.hp = Math.max(0, opponent.hp - finalDmg);
     opponent.vx = knockbackX;
+    opponent.vy = Math.max(opponent.vy, knockbackY);
+    opponent.groundBounceReady = knockbackY >= 4.0;
+    opponent.wallBounceReady = Math.abs(knockbackX) >= 5.5;
     opponent.hitWhiteFrames = 2;
     opponent.state = 'hitstun';
     opponent.stateTimer = 0;
@@ -1055,7 +1949,11 @@ export class Fighter3D {
     hooks.audio.playHeavyHit();
     hooks.triggerHitStop(0.08);
     hooks.triggerShake(0.35, 0.25);
-    hooks.particles.burst(opponent.x, 1.1, 0.4, this.cfg.color, 18, 5.5);
+    hooks.onImpactFlash(this.cfg.cssColor, true);
+    const dirX = Math.sign(knockbackX) || this.facing;
+    hooks.particles.spawnHitEffect(opponent.x, opponent.y + 1.15, 0.4, this.cfg.color, dirX, true, true);
+    hooks.physics.spawnImpactDebris(opponent.x, opponent.y + 1.15, dirX, this.cfg.color, 7, 8.6);
+    hooks.particles.spawnFloorMark(opponent.x, 0.4, this.cfg.color, 1.3);
     this.displayCombo++;
     this.comboWindow = 1.5;
     hooks.onFloatingTag(opponent.x, opponent.y + 2.0, `SUPER! -${finalDmg}`, '#facc15');

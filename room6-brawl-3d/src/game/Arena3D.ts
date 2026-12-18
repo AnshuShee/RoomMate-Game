@@ -611,9 +611,9 @@ export class Arena3D {
 
   setSuperDim(dimmed: boolean, tintHex = 0xfff4d6): void {
     this.superDimActive = dimmed;
-    this.hemiLight.intensity = dimmed ? 1.15 : 1.3;
+    this.hemiLight.intensity = dimmed ? 0.72 : 1.3;
     this.hemiLight.color.setHex(dimmed ? tintHex : 0xfff4d6);
-    this.mainLight.intensity = dimmed ? 1.55 : 1.75;
+    this.mainLight.intensity = dimmed ? 0.95 : 1.75;
   }
 
   update(dt: number): void {

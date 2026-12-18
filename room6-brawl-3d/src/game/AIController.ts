@@ -28,14 +28,15 @@ export class AIController {
 
     this.timer -= dt;
     if (this.timer <= 0) {
-      this.timer = this.difficulty === 'hard' ? 0.1 : this.difficulty === 'normal' ? 0.18 : 0.38;
-      if (incomingProj && Math.random() < 0.75 * rate) {
-        this.intent = Math.random() < 0.6 ? 'block' : 'jump';
-      } else if ((player.state === 'light' || player.state === 'heavy') && dist < 2.2 && Math.random() < 0.6 * rate) {
+      this.timer = this.difficulty === 'hard' ? 0.11 : this.difficulty === 'normal' ? 0.2 : 0.4;
+      const lowHp = ai.hp < ai.maxHp * 0.35;
+      if (incomingProj && Math.random() < 0.78 * rate) {
+        this.intent = Math.random() < 0.65 ? 'block' : 'jump';
+      } else if ((player.state === 'light' || player.state === 'heavy') && dist < 2.3 && Math.random() < 0.62 * rate) {
         this.intent = 'block';
-      } else if (dist > 2.0) {
+      } else if (dist > 2.1) {
         this.intent = 'approach';
-      } else if (dist < 0.9 && Math.random() < 0.25) {
+      } else if (dist < 1.0 && Math.random() < (lowHp ? 0.42 : 0.25)) {
         this.intent = 'retreat';
       } else {
         this.intent = 'idle';

@@ -48,7 +48,7 @@ export type NetPacket =
     }
   | {
       kind: 'EVENT';
-      event: 'HIT' | 'SHAKTI' | 'KO' | 'ROUND_START' | 'REMATCH';
+      event: 'HIT' | 'SHAKTI' | 'SUPER_START' | 'KO' | 'ROUND_START' | 'REMATCH';
       payload?: {
         x?: number;
         y?: number;
@@ -58,6 +58,8 @@ export type NetPacket =
         combo?: number;
         moveName?: string;
         fighterId?: string;
+        attackerId?: string;
+        freezeDuration?: number;
         winnerNum?: 1 | 2;
         round?: number;
       };
