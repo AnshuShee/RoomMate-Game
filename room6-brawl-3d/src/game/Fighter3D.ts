@@ -3,6 +3,7 @@ import type { FighterConfig, FighterId } from './Roster';
 import type { AudioSystem } from './AudioSystem';
 import type { Particles3D } from './Particles3D';
 import { loadFighterCutouts, type FighterCutoutSet } from './AssetLoader';
+import type { FighterSnapshot } from './OnlineManager';
 
 export interface FighterInput {
   left: boolean;
@@ -271,6 +272,28 @@ export class Fighter3D {
 
   addSuper(amount: number): void {
     this.superMeter = Math.min(100, this.superMeter + amount);
+  }
+
+  applyRemoteSnapshot(snap: FighterSnapshot, dt: number): void {
+    this.animTime += dt;
+    const lerpT = Math.min(1, dt * 18);
+    this.x += (snap.x - this.x) * lerpT;
+    this.y += (snap.y - this.y) * lerpT;
+    this.vx = snap.vx;
+    this.vy = snap.vy;
+    this.facing = snap.facing;
+    if (snap.hp < this.hp) {
+      this.hitWhiteFrames = 2;
+    }
+    this.hp = snap.hp;
+    this.superMeter = snap.superMeter;
+    this.state = snap.state;
+    this.stateTimer = snap.stateTimer;
+    this.group.position.set(this.x, this.y, 0.4);
+    const s = Math.max(0.35, 1 - this.y / 3.5);
+    this.shadowMesh.scale.setScalar(s);
+    this.shadowMesh.position.y = -this.y + 0.02;
+    this.animateBillboard();
   }
 
   private spawnAfterimage(color: number): void {

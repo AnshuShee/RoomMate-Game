@@ -59,10 +59,14 @@ export class Arena3D {
     this.tubeFill.position.set(0, 5.2, -0.8);
     scene.add(this.tubeFill);
 
-    // Cool blue-purple evening twilight rim from left/back windows
-    this.duskRim = new THREE.DirectionalLight(0x818cf8, 0.85);
-    this.duskRim.position.set(-5.5, 3.8, -3.5);
+    // Warm sunset/evening glow from windows + clean rim light for crisp fighter silhouettes
+    this.duskRim = new THREE.DirectionalLight(0xfb923c, 0.95);
+    this.duskRim.position.set(-5.8, 3.6, -3.2);
     scene.add(this.duskRim);
+
+    const coolEdgeRim = new THREE.DirectionalLight(0x60a5fa, 0.65);
+    coolEdgeRim.position.set(5.5, 4.0, -3.5);
+    scene.add(coolEdgeRim);
   }
 
   private buildProceduralRoom(): void {
@@ -79,6 +83,30 @@ export class Arena3D {
     floor.rotation.x = -Math.PI / 2;
     floor.receiveShadow = true;
     this.roomGroup.add(floor);
+
+    // Painted/chalked circular arcade fighting ring on center tiled floor
+    const ringMat = new THREE.MeshBasicMaterial({
+      color: 0xfef3c7,
+      transparent: true,
+      opacity: 0.42,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    });
+    const outerRing = new THREE.Mesh(new THREE.RingGeometry(2.85, 2.98, 48), ringMat);
+    outerRing.rotation.x = -Math.PI / 2;
+    outerRing.position.set(0, 0.015, 0.4);
+
+    const innerRing = new THREE.Mesh(
+      new THREE.RingGeometry(1.15, 1.22, 36),
+      new THREE.MeshBasicMaterial({ color: 0xf59e0b, transparent: true, opacity: 0.35, side: THREE.DoubleSide, depthWrite: false })
+    );
+    innerRing.rotation.x = -Math.PI / 2;
+    innerRing.position.set(0, 0.016, 0.4);
+
+    const centerLine = new THREE.Mesh(new THREE.PlaneGeometry(0.06, 5.7), ringMat);
+    centerLine.rotation.x = -Math.PI / 2;
+    centerLine.position.set(0, 0.015, 0.4);
+    this.roomGroup.add(outerRing, innerRing, centerLine);
 
     // 2. Two-tone weathered hostel plaster walls (cream upper + tan/ochre dado band)
     const wallTex = this.makeTwoToneWallTexture();

@@ -9,74 +9,56 @@
   <div id="app">
     <canvas id="three-canvas"></canvas>
 
-    <!-- IN-MATCH HUD (z-index: 10, pointer-events: none except buttons) -->
+    <!-- IN-MATCH HUD (Clean Minimal Arcade Layout) -->
     <div id="hud" class="hidden">
       <div class="hud-top">
-        <!-- Top-Left: Player 1 -->
+        <!-- Top-Left: P1 -->
         <div class="fighter-hud p1-hud">
-          <div class="avatar-frame p1-avatar-frame">
-            <img id="p1-avatar" alt="P1 Avatar" />
+          <div class="hud-name-row">
+            <span class="role-badge p1-role-badge">P1</span>
+            <span id="p1-name" class="fighter-name">ANSHU</span>
           </div>
-          <div class="hud-bars">
-            <div class="hud-name-row">
-              <span id="p1-name" class="fighter-name">ANSHU</span>
-              <div id="p1-pips" class="round-pips">
-                <span class="pip"></span>
-                <span class="pip"></span>
-              </div>
-            </div>
-            <div class="hp-bar-outer">
-              <div id="p1-hp-trail" class="hp-trail"></div>
-              <div id="p1-hp-fill" class="hp-fill p1-fill"></div>
-              <span id="p1-hp-text" class="hp-pct-inside">100%</span>
-            </div>
-            <div class="shakti-row">
-              <div class="shakti-bar-outer">
-                <div id="p1-super-fill" class="shakti-fill"></div>
-                <span class="shakti-tag">SHAKTI</span>
-                <span id="p1-super-label" class="shakti-pct">0%</span>
-              </div>
-            </div>
+          <div class="hp-bar-outer">
+            <div id="p1-hp-trail" class="hp-trail"></div>
+            <div id="p1-hp-fill" class="hp-fill p1-fill"></div>
           </div>
+          <div class="super-thin-outer">
+            <div id="p1-super-fill" class="super-thin-fill"></div>
+          </div>
+          <div id="p1-subtitle" class="hud-subtitle">100 HP • SUPER 0%</div>
         </div>
 
-        <!-- Top-Center: Open Round + Large Gold Timer -->
+        <!-- Top-Center: Diamond Pips + Timer + Mode Label -->
         <div class="hud-center">
-          <div id="ladder-pill" class="ladder-pill hidden">LADDER 1/5</div>
-          <div id="round-label" class="round-label">ROUND 1 - 60s</div>
-          <div id="match-timer" class="timer-box">60s</div>
-          <div class="hud-quick-btns">
-            <button id="btn-mute" class="icon-btn" title="Mute (M/N)">🔊</button>
-            <button id="btn-pause" class="icon-btn" title="Pause (Esc)">⏸</button>
+          <div class="timer-pips-row">
+            <div id="p1-pips" class="diamond-pips">
+              <span class="diamond-pip"></span>
+              <span class="diamond-pip"></span>
+            </div>
+            <div id="match-timer" class="timer-box">60</div>
+            <div id="p2-pips" class="diamond-pips">
+              <span class="diamond-pip"></span>
+              <span class="diamond-pip"></span>
+            </div>
           </div>
+          <div id="round-label" class="round-label">ROUND 1</div>
+          <div id="ladder-pill" class="ladder-pill hidden">LADDER 1/5</div>
         </div>
 
-        <!-- Top-Right: Opponent / P2 -->
+        <!-- Top-Right: P2 / BOT -->
         <div class="fighter-hud p2-hud">
-          <div class="hud-bars">
-            <div class="hud-name-row">
-              <div id="p2-pips" class="round-pips">
-                <span class="pip"></span>
-                <span class="pip"></span>
-              </div>
-              <span id="p2-name" class="fighter-name">OPPONENT / ARJUN</span>
-            </div>
-            <div class="hp-bar-outer">
-              <div id="p2-hp-trail" class="hp-trail"></div>
-              <div id="p2-hp-fill" class="hp-fill p2-fill"></div>
-              <span id="p2-hp-text" class="hp-pct-inside">100%</span>
-            </div>
-            <div class="shakti-row">
-              <div class="shakti-bar-outer">
-                <div id="p2-super-fill" class="shakti-fill"></div>
-                <span class="shakti-tag">SHAKTI</span>
-                <span id="p2-super-label" class="shakti-pct">0%</span>
-              </div>
-            </div>
+          <div class="hud-name-row p2-name-row">
+            <span id="p2-name" class="fighter-name">ARJUN</span>
+            <span id="p2-badge" class="role-badge p2-role-badge">BOT</span>
           </div>
-          <div class="avatar-frame p2-avatar-frame">
-            <img id="p2-avatar" alt="P2 Avatar" />
+          <div class="hp-bar-outer">
+            <div id="p2-hp-trail" class="hp-trail"></div>
+            <div id="p2-hp-fill" class="hp-fill p2-fill"></div>
           </div>
+          <div class="super-thin-outer">
+            <div id="p2-super-fill" class="super-thin-fill"></div>
+          </div>
+          <div id="p2-subtitle" class="hud-subtitle p2-sub">100 HP • SUPER 0%</div>
         </div>
       </div>
 
@@ -86,7 +68,7 @@
       <!-- Side-Center Combo Callouts -->
       <div id="p1-combo" class="combo-callout left-combo hidden">
         <div id="p1-combo-num" class="combo-num">3 HIT!</div>
-        <div id="p1-combo-move" class="combo-move">BLACK MAGIC CURSE!</div>
+        <div id="p1-combo-move" class="combo-move">TOP-BINS ROCKET!</div>
       </div>
       <div id="p2-combo" class="combo-callout right-combo hidden">
         <div id="p2-combo-num" class="combo-num">3 HIT!</div>
@@ -105,10 +87,20 @@
         <div id="super-cue-title" class="super-cue-title">BLACK MAGIC CURSE!</div>
       </div>
 
-      <!-- Bottom Breaking News Ticker -->
-      <div class="news-ticker">
-        <div class="ticker-track">
-          <span id="ticker-text" class="ticker-text">ROOM 6 BREAKING NEWS: FIGHT FOR THE TOP BUNK!</span>
+      <!-- Bottom Control Hint Bar + Circular Mute/Pause -->
+      <div class="hud-bottom-bar">
+        <div id="desktop-hints" class="hint-pills">
+          <span class="hint-pill"><b>A D</b> Move</span>
+          <span class="hint-pill"><b>W</b> Jump</span>
+          <span class="hint-pill"><b>S</b> Duck</span>
+          <span class="hint-pill"><b>J</b> Punch</span>
+          <span class="hint-pill"><b>K</b> Kick</span>
+          <span class="hint-pill"><b>F</b> Grab</span>
+          <span class="hint-pill"><b>L</b> Super</span>
+        </div>
+        <div class="bottom-right-btns">
+          <button id="btn-mute" class="circle-icon-btn" title="Mute (M/N)">🔊</button>
+          <button id="btn-pause" class="circle-icon-btn" title="Pause (Esc)">⏸</button>
         </div>
       </div>
     </div>
@@ -134,29 +126,29 @@
         <p class="game-subtitle">Dynamic 3D Hostel Showdown — Best of 3 Rounds</p>
 
         <div class="mode-buttons">
-          <button class="btn btn-primary" data-mode="cpu-easy">
-            <span class="btn-title">P1 vs CPU (Easy)</span>
-            <span class="btn-desc">Casual hostel warm-up</span>
-          </button>
-          <button class="btn btn-accent" data-mode="cpu-normal">
-            <span class="btn-title">P1 vs CPU (Normal)</span>
-            <span class="btn-desc">Balanced blocks &amp; combos</span>
-          </button>
-          <button class="btn btn-danger" data-mode="cpu-hard">
-            <span class="btn-title">P1 vs CPU (Hard)</span>
-            <span class="btn-desc">Ruthless roommate AI</span>
+          <button class="btn btn-primary" data-mode="cpu-normal">
+            <span class="btn-title">VS BOT</span>
+            <span class="btn-desc">1P vs Hostel AI</span>
           </button>
           <button class="btn btn-secondary" data-mode="pvp">
-            <span class="btn-title">Local P1 vs P2</span>
-            <span class="btn-desc">Same-device 2P showdown</span>
+            <span class="btn-title">LOCAL 2P</span>
+            <span class="btn-desc">Same-device 2-player</span>
           </button>
           <button class="btn btn-ladder" data-mode="ladder">
-            <span class="btn-title">🏆 Hostel Ladder</span>
+            <span class="btn-title">🏆 HOSTEL LADDER</span>
             <span class="btn-desc">Beat all 5 roommates</span>
           </button>
+          <button class="btn btn-accent" data-mode="practice">
+            <span class="btn-title">🥊 PRACTICE</span>
+            <span class="btn-desc">Infinite ∞ timer &amp; auto-heal</span>
+          </button>
+          <button class="btn btn-danger" data-mode="cpu-hard">
+            <span class="btn-title">VS BOT (HARD)</span>
+            <span class="btn-desc">Ruthless roommate AI</span>
+          </button>
           <button class="btn btn-lobby" id="btn-open-lobby">
-            <span class="btn-title">🌐 Room Code Lobby</span>
-            <span class="btn-desc">4-letter WebRTC stub</span>
+            <span class="btn-title">🌐 ONLINE (ROOM CODE)</span>
+            <span class="btn-desc">Free WebRTC P2P 1v1</span>
           </button>
         </div>
 
@@ -175,9 +167,10 @@
           <div class="select-title-wrap">
             <h2>SELECT YOUR ROOMMATE</h2>
             <div class="mode-toggle-bar">
-              <button class="mode-chip" data-switch-mode="cpu-normal">P1 vs CPU</button>
-              <button class="mode-chip" data-switch-mode="pvp">Local P1 vs P2</button>
-              <button class="mode-chip" data-switch-mode="ladder">Hostel Ladder</button>
+              <button class="mode-chip" data-switch-mode="cpu-normal">VS BOT</button>
+              <button class="mode-chip" data-switch-mode="pvp">LOCAL 2P</button>
+              <button class="mode-chip" data-switch-mode="ladder">LADDER</button>
+              <button class="mode-chip" data-switch-mode="practice">PRACTICE</button>
             </div>
           </div>
           <button id="btn-start-match" class="btn btn-accent btn-start">FIGHT! →</button>
@@ -189,6 +182,7 @@
             <div class="slot-info">
               <div class="slot-tag-row">
                 <span class="slot-tag p1-tag">P1</span>
+                <span id="p1-ready-pill" class="ready-pill hidden">READY</span>
                 <button id="btn-random-p1" class="btn-random" title="Random P1">🎲 Random</button>
               </div>
               <div id="slot-p1-name" class="slot-name">Souvik Biswas</div>
@@ -203,6 +197,7 @@
             <div class="slot-info">
               <div class="slot-tag-row">
                 <span id="slot-p2-tag" class="slot-tag p2-tag">CPU</span>
+                <span id="p2-ready-pill" class="ready-pill hidden">READY</span>
                 <button id="btn-random-p2" class="btn-random" title="Random P2">🎲 Random</button>
               </div>
               <div id="slot-p2-name" class="slot-name">Atul</div>
@@ -216,26 +211,28 @@
       </div>
     </div>
 
-    <!-- PLAY WITH A FRIEND LOBBY STUB -->
+    <!-- ONLINE 1V1 ROOM CODE LOBBY -->
     <div id="screen-lobby" class="overlay hidden">
       <div class="modal-card glass-panel">
-        <h2>PLAY WITH A FRIEND</h2>
-        <p class="lobby-sub">WebRTC / PeerJS-ready 4-letter Room Code Lobby</p>
+        <h2>ONLINE (ROOM CODE)</h2>
+        <p class="lobby-sub">WebRTC P2P 1v1 • Share a 5-character code</p>
         <div class="lobby-section">
-          <button id="btn-create-room" class="btn btn-accent">Create Room Code</button>
+          <button id="btn-create-room" class="btn btn-accent">CREATE ROOM</button>
           <div id="created-room-box" class="room-code-box hidden">
             <span>ROOM CODE:</span>
-            <strong id="created-room-code">R6BW</strong>
-            <small>Waiting for friend to join (PeerJS signaling stub ready)...</small>
+            <div class="code-copy-row">
+              <strong id="created-room-code">R6X4B</strong>
+              <button id="btn-copy-code" class="btn-small">COPY CODE</button>
+            </div>
           </div>
         </div>
         <div class="lobby-divider">OR JOIN A ROOM</div>
         <div class="lobby-join-row">
-          <input id="input-room-code" type="text" maxlength="4" placeholder="ABCD" />
-          <button id="btn-join-room" class="btn btn-primary">Join</button>
+          <input id="input-room-code" type="text" maxlength="5" placeholder="R6X4B" />
+          <button id="btn-join-room" class="btn btn-primary">JOIN</button>
         </div>
-        <p id="lobby-join-feedback" class="lobby-feedback"></p>
-        <button id="btn-lobby-back" class="btn btn-ghost">← Back to Menu</button>
+        <p id="lobby-join-feedback" class="lobby-feedback">Ready to host or join.</p>
+        <button id="btn-lobby-back" class="btn btn-ghost">← BACK</button>
       </div>
     </div>
 
@@ -251,6 +248,10 @@
               <option value="low">LOW (60fps Budget)</option>
               <option value="high">HIGH (Shadows + High DPR)</option>
             </select>
+          </label>
+          <label class="setting-row">
+            <span>Practice: Auto-Fill Super (100%)</span>
+            <input type="checkbox" id="toggle-practice-super" checked />
           </label>
           <label class="setting-row">
             <span>Hindi Meme Sounds: ON / OFF</span>

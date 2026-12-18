@@ -9,9 +9,9 @@ import { Arena3D } from './Arena3D';
 import { Fighter3D, type GameHooks, type Projectile3D } from './Fighter3D';
 import { InputManager } from './InputManager';
 import { AIController, type CpuDifficulty } from './AIController';
-import { LobbyStub } from './LobbyStub';
+import { OnlineManager, type NetPacket, type RemoteInputPacket } from './OnlineManager';
 
-type Mode = 'cpu-easy' | 'cpu-normal' | 'cpu-hard' | 'pvp' | 'ladder';
+type Mode = 'cpu-easy' | 'cpu-normal' | 'cpu-hard' | 'pvp' | 'ladder' | 'practice' | 'online';
 type GfxQuality = 'auto' | 'low' | 'high';
 
 interface FloatingTag {
@@ -29,7 +29,14 @@ export class Game {
   private particles: Particles3D;
   private audio = new AudioSystem();
   private input: InputManager;
-  private lobby = new LobbyStub();
+  private online = new OnlineManager();
+  private p1Ready = false;
+  private p2Ready = false;
+  private remoteInput: RemoteInputPacket = { left: false, right: false, jump: false, crouch: false, light: false, heavy: false, grab: false, super: false };
+  private prevRemoteInput: RemoteInputPacket = { left: false, right: false, jump: false, crouch: false, light: false, heavy: false, grab: false, super: false };
+  private lastSentInputStr = '';
+  private netSendTimer = 0;
+  private remoteProjMeshes = new Map<number, THREE.Mesh>();
 
   private mode: Mode = 'cpu-normal';
   private gfxSetting: GfxQuality = 'auto';
@@ -66,6 +73,8 @@ export class Game {
   private activeTimelines: gsap.core.Timeline[] = [];
   private p1ReadyPulsed = false;
   private p2ReadyPulsed = false;
+  private practiceAutoSuper = true;
+  private practiceHealTimer = 0;
   private winsByFighter: Record<string, number> = {};
   private lastTime = performance.now();
   private projVec = new THREE.Vector3();
@@ -94,6 +103,7 @@ export class Game {
     this.buildRosterUI();
     this.renderLeaderboard();
     this.bindUI();
+    this.bindOnline();
 
     // Probe public/portraits/<id>.png in background
     Promise.all(ROSTER.map((f) => probeRealPortrait(f.id))).then((results) => {
@@ -138,6 +148,144 @@ export class Game {
     bar.innerHTML = `<span class="lb-title">🏆 ROOM 6 LEADERBOARD</span><div class="lb-items">${items}</div>`;
   }
 
+  private bindOnline(): void {
+    const fb = document.getElementById('lobby-join-feedback')!;
+    this.online.onStatus = (msg, isErr) => {
+      fb.textContent = msg;
+      fb.classList.toggle('err', Boolean(isErr));
+    };
+    this.online.onConnected = (role) => {
+      this.mode = 'online';
+      this.p1Ready = false;
+      this.p2Ready = false;
+      this.showScreen('select');
+      this.refreshSelectUI();
+      const myPick = role === 'host' ? this.p1Pick : this.p2Pick;
+      this.online.send({ kind: 'SELECT_SYNC', pickIdx: myPick, ready: false });
+    };
+    this.online.onDisconnected = () => {
+      if (this.screen === 'match' || this.screen === 'select') {
+        this.showBanner('OPPONENT LEFT', 'Connection lost');
+        setTimeout(() => {
+          this.online.destroy();
+          this.showScreen('lobby');
+        }, 1400);
+      }
+    };
+    this.online.onPacket = (pkt) => this.handleNetPacket(pkt);
+  }
+
+  private handleNetPacket(pkt: NetPacket): void {
+    if (pkt.kind === 'SELECT_SYNC') {
+      if (this.online.role === 'host') {
+        this.p2Pick = pkt.pickIdx;
+        this.p2Ready = pkt.ready;
+      } else {
+        this.p1Pick = pkt.pickIdx;
+        this.p1Ready = pkt.ready;
+      }
+      this.refreshSelectUI();
+      if (this.p1Ready && this.p2Ready && this.screen === 'select') {
+        this.startMatch();
+      }
+    } else if (pkt.kind === 'INPUT' && this.online.role === 'host') {
+      this.remoteInput = pkt.input;
+    } else if (pkt.kind === 'STATE' && this.online.role === 'guest' && this.p1 && this.p2) {
+      this.p1.applyRemoteSnapshot(pkt.p1, 0.04);
+      this.p2.applyRemoteSnapshot(pkt.p2, 0.04);
+      this.timer = pkt.timer;
+      this.round = pkt.round;
+      this.phase = pkt.phase;
+      this.p1Wins = pkt.p1Wins;
+      this.p2Wins = pkt.p2Wins;
+      this.syncRemoteProjectiles(pkt.projectiles);
+      this.syncHUD();
+    } else if (pkt.kind === 'EVENT' && this.online.role === 'guest') {
+      const ev = pkt.payload || {};
+      if (pkt.event === 'HIT' && ev.x !== undefined && ev.y !== undefined && ev.text) {
+        this.spawnFloatingTag(ev.x, ev.y, ev.text, ev.color || '#fde047');
+        if (ev.playerNum && ev.combo && ev.combo >= 2 && ev.moveName) {
+          this.showCombo(ev.playerNum, ev.combo, ev.moveName);
+        }
+      } else if (pkt.event === 'SHAKTI' && ev.playerNum && this.p1 && this.p2) {
+        const f = ev.playerNum === 1 ? this.p1 : this.p2;
+        this.superCueTimer = 0.25;
+        document.getElementById('super-cue-fighter')!.textContent = f.cfg.name.toUpperCase();
+        document.getElementById('super-cue-title')!.textContent = `${f.cfg.superName.toUpperCase()}!`;
+        document.getElementById('super-cue')!.classList.remove('hidden');
+      } else if (pkt.event === 'KO' && this.p1 && this.p2) {
+        const winner = ev.winnerNum === 1 ? this.p1 : this.p2;
+        this.showBanner(winner.cfg.koBanner, `${winner.cfg.shortName} WINS THE ROUND!`);
+        setTimeout(() => {
+          if (this.p1Wins >= 2 || this.p2Wins >= 2) this.showVictoryScreen();
+        }, 1800);
+      } else if (pkt.event === 'ROUND_START') {
+        this.round = ev.round || this.round;
+        this.startRound();
+      } else if (pkt.event === 'REMATCH') {
+        this.startMatch();
+      }
+    }
+  }
+
+  private syncRemoteProjectiles(snaps: { type: string; x: number; y: number; radius: number; color: number }[]): void {
+    for (const [idx, mesh] of this.remoteProjMeshes.entries()) {
+      if (idx >= snaps.length) {
+        this.scene.remove(mesh);
+        this.remoteProjMeshes.delete(idx);
+      }
+    }
+    snaps.forEach((s, idx) => {
+      let mesh = this.remoteProjMeshes.get(idx);
+      if (!mesh) {
+        const geo = s.type === 'jet_spray' ? new THREE.BoxGeometry(1.1, 0.2, 0.2) : new THREE.SphereGeometry(s.radius, 10, 10);
+        mesh = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ color: s.color }));
+        this.scene.add(mesh);
+        this.remoteProjMeshes.set(idx, mesh);
+      }
+      mesh.position.set(s.x, s.y, 0.4);
+    });
+  }
+
+  private buildGuestInput(): ReturnType<InputManager['pollP2']> {
+    const r = this.remoteInput;
+    const p = this.prevRemoteInput;
+    const comboGrab = r.light && r.heavy && (!p.light || !p.heavy);
+    const res = {
+      ...r,
+      justJump: r.jump && !p.jump,
+      justGrab: (r.grab && !p.grab) || comboGrab,
+      justLight: !comboGrab && r.light && !p.light,
+      justHeavy: !comboGrab && r.heavy && !p.heavy,
+      justSuper: r.super && !p.super,
+    };
+    this.prevRemoteInput = { ...r };
+    return res;
+  }
+
+  private showVictoryScreen(): void {
+    if (!this.p1 || !this.p2) return;
+    const p1Won = this.p1Wins >= 2;
+    const winner = p1Won ? this.p1 : this.p2;
+    this.recordWin(winner.id);
+    const isLadder = this.mode === 'ladder';
+    const ladderDone = isLadder && p1Won && this.ladderIdx >= this.ladderOpponents.length - 1;
+    const ladderNext = isLadder && p1Won && this.ladderIdx < this.ladderOpponents.length - 1;
+
+    document.getElementById('victory-trophy')!.classList.toggle('hidden', !ladderDone);
+    document.getElementById('btn-ladder-next')!.classList.toggle('hidden', !ladderNext);
+    document.getElementById('victory-ko-tag')!.textContent = this.lastKO;
+    (document.getElementById('victory-avatar') as HTMLImageElement).src = getFighterPortrait(winner.cfg);
+    document.getElementById('victory-headline')!.textContent = ladderDone
+      ? `${winner.cfg.name.toUpperCase()} IS CHAMPION!`
+      : `${winner.cfg.name.toUpperCase()} WINS!`;
+    document.getElementById('victory-banter')!.textContent = `"${winner.cfg.quote}"`;
+    document.getElementById('victory-score')!.textContent = isLadder
+      ? `Ladder Match ${this.ladderIdx + 1}/5 • ${this.p1Wins} – ${this.p2Wins}`
+      : `Final Score: ${this.p1Wins} – ${this.p2Wins}`;
+    this.showScreen('victory');
+  }
+
   private applyGraphics(q: GfxQuality): void {
     this.gfxSetting = q;
     const isLow = q === 'low' || (q === 'auto' && this.input.isTouchDevice);
@@ -166,7 +314,15 @@ export class Game {
       `;
       card.addEventListener('click', () => {
         this.audio.unlock();
-        if (this.mode === 'ladder') {
+        if (this.mode === 'online') {
+          if (this.online.role === 'host') {
+            this.p1Pick = idx;
+            this.online.send({ kind: 'SELECT_SYNC', pickIdx: this.p1Pick, ready: this.p1Ready });
+          } else if (this.online.role === 'guest') {
+            this.p2Pick = idx;
+            this.online.send({ kind: 'SELECT_SYNC', pickIdx: this.p2Pick, ready: this.p2Ready });
+          }
+        } else if (this.mode === 'ladder') {
           this.p1Pick = idx;
           this.selectingSlot = 1;
         } else if (this.selectingSlot === 1) {
@@ -200,9 +356,20 @@ export class Game {
       document.getElementById('slot-p2-name')!.textContent = '5 Roommates';
       document.getElementById('slot-p2-moves')!.textContent = 'Back-to-back Hostel Gauntlet';
     } else {
-      document.getElementById('slot-p2-tag')!.textContent = this.mode === 'pvp' ? 'P2' : 'CPU';
+      document.getElementById('slot-p2-tag')!.textContent = this.mode === 'pvp' || this.mode === 'online' ? 'P2' : 'CPU';
       document.getElementById('slot-p2-name')!.textContent = p2.name;
       document.getElementById('slot-p2-moves')!.textContent = `${p2.weapon} • ${p2.superName}`;
+    }
+
+    const isOnline = this.mode === 'online';
+    document.getElementById('p1-ready-pill')!.classList.toggle('hidden', !(isOnline && this.p1Ready));
+    document.getElementById('p2-ready-pill')!.classList.toggle('hidden', !(isOnline && this.p2Ready));
+    const startBtn = document.getElementById('btn-start-match')!;
+    if (isOnline) {
+      const myReady = this.online.role === 'host' ? this.p1Ready : this.p2Ready;
+      startBtn.textContent = myReady ? 'READY! ✓' : 'READY →';
+    } else {
+      startBtn.textContent = 'FIGHT! →';
     }
 
     document.getElementById('slot-p1')!.classList.toggle('active-slot', this.selectingSlot === 1);
@@ -261,33 +428,82 @@ export class Game {
     document.getElementById('slot-p2')!.addEventListener('click', () => { this.selectingSlot = 2; this.refreshSelectUI(); });
 
     document.getElementById('btn-open-lobby')!.addEventListener('click', () => this.showScreen('lobby'));
-    document.getElementById('btn-lobby-back')!.addEventListener('click', () => this.showScreen('title'));
+    document.getElementById('btn-lobby-back')!.addEventListener('click', () => {
+      this.online.destroy();
+      document.getElementById('created-room-box')!.classList.add('hidden');
+      this.showScreen('title');
+    });
     document.getElementById('btn-create-room')!.addEventListener('click', () => {
-      document.getElementById('created-room-code')!.textContent = this.lobby.createRoom();
+      const code = this.online.createRoom();
+      document.getElementById('created-room-code')!.textContent = code;
       document.getElementById('created-room-box')!.classList.remove('hidden');
     });
+    document.getElementById('btn-copy-code')!.addEventListener('click', () => {
+      const code = document.getElementById('created-room-code')!.textContent || '';
+      navigator.clipboard?.writeText(code).catch(() => {});
+      const btn = document.getElementById('btn-copy-code')!;
+      btn.textContent = 'COPIED!';
+      setTimeout(() => (btn.textContent = 'COPY CODE'), 1200);
+    });
+    const roomInput = document.getElementById('input-room-code') as HTMLInputElement;
+    roomInput.addEventListener('input', () => {
+      roomInput.value = roomInput.value.toUpperCase().replace(/[^A-Z0-9]/g, '');
+    });
     document.getElementById('btn-join-room')!.addEventListener('click', () => {
-      const code = (document.getElementById('input-room-code') as HTMLInputElement).value;
-      document.getElementById('lobby-join-feedback')!.textContent = this.lobby.joinRoom(code).message;
+      this.online.joinRoom(roomInput.value);
     });
 
-    document.getElementById('btn-select-back')!.addEventListener('click', () => this.showScreen('title'));
-    document.getElementById('btn-start-match')!.addEventListener('click', () => this.startMatch());
+    document.getElementById('btn-select-back')!.addEventListener('click', () => {
+      if (this.mode === 'online') this.online.destroy();
+      this.showScreen('title');
+    });
+    document.getElementById('btn-start-match')!.addEventListener('click', () => {
+      if (this.mode === 'online') {
+        if (this.online.role === 'host') {
+          this.p1Ready = !this.p1Ready;
+          this.online.send({ kind: 'SELECT_SYNC', pickIdx: this.p1Pick, ready: this.p1Ready });
+        } else if (this.online.role === 'guest') {
+          this.p2Ready = !this.p2Ready;
+          this.online.send({ kind: 'SELECT_SYNC', pickIdx: this.p2Pick, ready: this.p2Ready });
+        }
+        this.refreshSelectUI();
+        if (this.p1Ready && this.p2Ready) this.startMatch();
+        return;
+      }
+      this.startMatch();
+    });
 
     document.getElementById('btn-pause')!.addEventListener('click', () => this.togglePause());
     document.getElementById('btn-resume')!.addEventListener('click', () => this.togglePause(false));
     document.getElementById('btn-restart')!.addEventListener('click', () => { this.togglePause(false); this.startMatch(); });
     document.getElementById('btn-pause-select')!.addEventListener('click', () => { this.togglePause(false); this.showScreen('select'); });
-    document.getElementById('btn-pause-home')!.addEventListener('click', () => { this.togglePause(false); this.showScreen('title'); });
+    document.getElementById('btn-pause-home')!.addEventListener('click', () => {
+      this.togglePause(false);
+      if (this.mode === 'online') this.online.destroy();
+      this.showScreen('title');
+    });
 
     document.getElementById('btn-ladder-next')!.addEventListener('click', () => {
       this.ladderIdx++;
       this.p2Pick = this.ladderOpponents[this.ladderIdx];
       this.startCurrentMatch();
     });
-    document.getElementById('btn-rematch')!.addEventListener('click', () => this.startMatch());
-    document.getElementById('btn-victory-select')!.addEventListener('click', () => this.showScreen('select'));
-    document.getElementById('btn-victory-home')!.addEventListener('click', () => this.showScreen('title'));
+    document.getElementById('btn-rematch')!.addEventListener('click', () => {
+      if (this.mode === 'online' && this.online.role === 'host') {
+        this.online.send({ kind: 'EVENT', event: 'REMATCH' });
+      }
+      this.startMatch();
+    });
+    document.getElementById('btn-victory-select')!.addEventListener('click', () => {
+      this.p1Ready = false;
+      this.p2Ready = false;
+      this.showScreen('select');
+      this.refreshSelectUI();
+    });
+    document.getElementById('btn-victory-home')!.addEventListener('click', () => {
+      if (this.mode === 'online') this.online.destroy();
+      this.showScreen('title');
+    });
 
     document.getElementById('btn-dismiss-rotate')?.addEventListener('click', () => {
       document.getElementById('rotate-nudge')!.classList.add('dismissed');
@@ -312,6 +528,14 @@ export class Game {
       const val = (e.target as HTMLInputElement).checked;
       this.audio.setMemeEnabled(val);
     });
+
+    const practiceSuperEl = document.getElementById('toggle-practice-super') as HTMLInputElement | null;
+    if (practiceSuperEl) {
+      practiceSuperEl.checked = this.practiceAutoSuper;
+      practiceSuperEl.addEventListener('change', (e) => {
+        this.practiceAutoSuper = (e.target as HTMLInputElement).checked;
+      });
+    }
 
     document.getElementById('select-gfx')!.addEventListener('change', (e) => {
       this.applyGraphics((e.target as HTMLSelectElement).value as GfxQuality);
@@ -340,8 +564,8 @@ export class Game {
       '#p2-combo',
       '#p1-hp-trail',
       '#p2-hp-trail',
-      '.p1-hud .shakti-bar-outer',
-      '.p2-hud .shakti-bar-outer',
+      '.p1-hud .super-thin-outer',
+      '.p2-hud .super-thin-outer',
       '.touch-btn.act-super',
       '.victory-card',
       this.shakeOffset,
@@ -397,7 +621,7 @@ export class Game {
     this.round = 1;
     this.paused = false;
     const diff: CpuDifficulty = this.mode === 'cpu-hard' ? 'hard' : this.mode === 'cpu-easy' ? 'easy' : 'normal';
-    this.ai = this.mode === 'pvp' ? null : new AIController(diff);
+    this.ai = this.mode === 'pvp' || this.mode === 'practice' || this.mode === 'online' ? null : new AIController(diff);
 
     const ladderPill = document.getElementById('ladder-pill')!;
     ladderPill.classList.toggle('hidden', this.mode !== 'ladder');
@@ -409,8 +633,6 @@ export class Game {
 
     document.documentElement.style.setProperty('--p1-accent', p1Cfg.cssColor);
     document.documentElement.style.setProperty('--p2-accent', p2Cfg.cssColor);
-    (document.getElementById('p1-avatar') as HTMLImageElement).src = getFighterPortrait(p1Cfg);
-    (document.getElementById('p2-avatar') as HTMLImageElement).src = getFighterPortrait(p2Cfg);
 
     this.showScreen('match');
     this.startRound();
@@ -435,13 +657,21 @@ export class Game {
     this.superCueTimer = 0;
     this.p1ComboTimer = 0;
     this.p2ComboTimer = 0;
+    this.practiceHealTimer = 0;
     document.getElementById('p1-combo')!.classList.add('hidden');
     document.getElementById('p2-combo')!.classList.add('hidden');
     this.arena.setSuperDim(false);
 
-    document.getElementById('p1-name')!.textContent = p1Cfg.name.toUpperCase();
-    document.getElementById('p2-name')!.textContent = this.mode === 'pvp' ? p2Cfg.name.toUpperCase() : `OPPONENT / ${p2Cfg.name.toUpperCase()}`;
-    document.getElementById('round-label')!.textContent = `ROUND ${this.round} - 60s`;
+    if (this.mode === 'practice' && this.practiceAutoSuper) {
+      this.p1.superMeter = 100;
+      this.p2.superMeter = 100;
+    }
+
+    document.getElementById('p1-name')!.textContent = p1Cfg.shortName;
+    document.getElementById('p2-name')!.textContent = p2Cfg.shortName;
+    const p2Badge = document.getElementById('p2-badge');
+    if (p2Badge) p2Badge.textContent = this.mode === 'pvp' || this.mode === 'online' ? 'P2' : this.mode === 'practice' ? 'DUMMY' : 'BOT';
+    document.getElementById('round-label')!.textContent = this.mode === 'practice' ? 'PRACTICE' : `ROUND ${this.round}`;
     this.setNews(`${p1Cfg.name.toUpperCase()} VS ${p2Cfg.name.toUpperCase()} — FIGHT FOR THE TOP BUNK!`);
 
     if (this.round === 1) {
@@ -488,7 +718,8 @@ export class Game {
   }
 
   private setNews(text: string): void {
-    document.getElementById('ticker-text')!.textContent = `ROOM 6 BREAKING NEWS: ${text}`;
+    const el = document.getElementById('ticker-text');
+    if (el) el.textContent = `ROOM 6 BREAKING NEWS: ${text}`;
   }
 
   private spawnFloatingTag(wx: number, wy: number, text: string, color: string): void {
@@ -572,6 +803,9 @@ export class Game {
         this.activeTimelines.push(tl);
       },
       triggerSuperCue: (f) => {
+        if (this.mode === 'online' && this.online.role === 'host') {
+          this.online.send({ kind: 'EVENT', event: 'SHAKTI', payload: { playerNum: f.playerNum } });
+        }
         this.superCueTimer = 0.25;
         document.getElementById('super-cue-fighter')!.textContent = f.cfg.name.toUpperCase();
         document.getElementById('super-cue-title')!.textContent = `${f.cfg.superName.toUpperCase()}!`;
@@ -623,13 +857,28 @@ export class Game {
       },
       setArenaDim: (dim, hex) => this.arena.setSuperDim(dim, hex),
       onNews: (txt) => this.setNews(txt),
-      onFloatingTag: (x, y, txt, col) => this.spawnFloatingTag(x, y, txt, col),
-      onCombo: (p, c, m) => this.showCombo(p, c, m),
+      onFloatingTag: (x, y, txt, col) => {
+        this.spawnFloatingTag(x, y, txt, col);
+        if (this.mode === 'online' && this.online.role === 'host') {
+          this.online.send({ kind: 'EVENT', event: 'HIT', payload: { x, y, text: txt, color: col } });
+        }
+      },
+      onCombo: (p, c, m) => {
+        this.showCombo(p, c, m);
+        if (this.mode === 'online' && this.online.role === 'host') {
+          this.online.send({ kind: 'EVENT', event: 'HIT', payload: { playerNum: p, combo: c, moveName: m, text: '' } });
+        }
+      },
       onKO: (winner, loser) => this.handleKO(winner, loser),
     };
   }
 
   private handleKO(winner: Fighter3D, loser: Fighter3D): void {
+    if (this.mode === 'practice') {
+      loser.hp = 100;
+      loser.state = 'idle';
+      return;
+    }
     if (this.phase !== 'fight') return;
     loser.state = 'ko';
     this.phase = 'ko';
@@ -639,6 +888,9 @@ export class Game {
     this.lastKO = winner.cfg.koBanner;
     this.showBanner(winner.cfg.koBanner, `${winner.cfg.shortName} WINS THE ROUND!`);
     this.audio.playKOMeme();
+    if (this.mode === 'online' && this.online.role === 'host') {
+      this.online.send({ kind: 'EVENT', event: 'KO', payload: { winnerNum: winner.playerNum } });
+    }
     this.setNews(`${winner.cfg.name.toUpperCase()} NE BOLA: KHATAM, TATA, BYE-BYE! (${winner.cfg.koBanner})`);
     this.syncHUD();
   }
@@ -647,11 +899,9 @@ export class Game {
     if (!this.p1 || !this.p2) return;
     document.getElementById('p1-hp-fill')!.style.width = `${this.p1.hp}%`;
     gsap.to('#p1-hp-trail', { width: `${this.p1.hp}%`, duration: 0.45, ease: 'power2.out', overwrite: 'auto' });
-    document.getElementById('p1-hp-text')!.textContent = `${Math.ceil(this.p1.hp)}%`;
 
     document.getElementById('p2-hp-fill')!.style.width = `${this.p2.hp}%`;
     gsap.to('#p2-hp-trail', { width: `${this.p2.hp}%`, duration: 0.45, ease: 'power2.out', overwrite: 'auto' });
-    document.getElementById('p2-hp-text')!.textContent = `${Math.ceil(this.p2.hp)}%`;
 
     const s1 = Math.floor(this.p1.superMeter);
     const s2 = Math.floor(this.p2.superMeter);
@@ -661,31 +911,42 @@ export class Game {
     f2.style.width = `${s2}%`;
     f1.classList.toggle('ready', s1 >= 100);
     f2.classList.toggle('ready', s2 >= 100);
-    document.getElementById('p1-super-label')!.textContent = `${s1}%`;
-    document.getElementById('p2-super-label')!.textContent = `${s2}%`;
+
+    const p1Sub = document.getElementById('p1-subtitle');
+    if (p1Sub) p1Sub.textContent = `${Math.ceil(this.p1.hp)} HP • ${s1 >= 100 ? 'SUPER READY' : `SUPER ${s1}%`}`;
+    const p2Sub = document.getElementById('p2-subtitle');
+    if (p2Sub) p2Sub.textContent = `${Math.ceil(this.p2.hp)} HP • ${s2 >= 100 ? 'SUPER READY' : `SUPER ${s2}%`}`;
 
     document.querySelector('.touch-btn.act-super')?.classList.toggle('super-ready-cyan', s1 >= 100);
 
     if (s1 >= 100 && !this.p1ReadyPulsed) {
       this.p1ReadyPulsed = true;
-      gsap.fromTo('.p1-hud .shakti-bar-outer, .touch-btn.act-super', { scale: 1 }, { scale: 1.09, duration: 0.2, yoyo: true, repeat: 3, overwrite: 'auto' });
+      gsap.fromTo('.p1-hud .super-thin-outer, .touch-btn.act-super', { scale: 1 }, { scale: 1.09, duration: 0.2, yoyo: true, repeat: 3, overwrite: 'auto' });
     } else if (s1 < 100) {
       this.p1ReadyPulsed = false;
     }
 
     if (s2 >= 100 && !this.p2ReadyPulsed) {
       this.p2ReadyPulsed = true;
-      gsap.fromTo('.p2-hud .shakti-bar-outer', { scale: 1 }, { scale: 1.09, duration: 0.2, yoyo: true, repeat: 3, overwrite: 'auto' });
+      gsap.fromTo('.p2-hud .super-thin-outer', { scale: 1 }, { scale: 1.09, duration: 0.2, yoyo: true, repeat: 3, overwrite: 'auto' });
     } else if (s2 < 100) {
       this.p2ReadyPulsed = false;
     }
 
     const timerBox = document.getElementById('match-timer')!;
-    const secs = Math.ceil(this.timer);
-    const secStr = `${String(secs).padStart(2, '0')}s`;
-    document.getElementById('round-label')!.textContent = `ROUND ${this.round} - ${secStr}`;
-    timerBox.textContent = secStr;
-    timerBox.classList.toggle('low-time', secs <= 10 && this.phase === 'fight');
+    const isPractice = this.mode === 'practice';
+    if (isPractice) {
+      timerBox.textContent = '∞';
+      timerBox.classList.add('infinite');
+      timerBox.classList.remove('low-time');
+      document.getElementById('round-label')!.textContent = 'PRACTICE';
+    } else {
+      const secs = Math.ceil(this.timer);
+      timerBox.textContent = String(secs).padStart(2, '0');
+      timerBox.classList.remove('infinite');
+      timerBox.classList.toggle('low-time', secs <= 10 && this.phase === 'fight');
+      document.getElementById('round-label')!.textContent = `ROUND ${this.round}`;
+    }
 
     const p1Pips = document.getElementById('p1-pips')!.children;
     const p2Pips = document.getElementById('p2-pips')!.children;
@@ -788,38 +1049,69 @@ export class Game {
           this.p2.update(simDt, empty, this.p1, hooks);
           if (this.phaseTimer >= 2.1) {
             if (this.p1Wins >= 2 || this.p2Wins >= 2) {
-              const p1Won = this.p1Wins >= 2;
-              const winner = p1Won ? this.p1 : this.p2;
-              this.recordWin(winner.id);
-              const isLadder = this.mode === 'ladder';
-              const ladderDone = isLadder && p1Won && this.ladderIdx >= this.ladderOpponents.length - 1;
-              const ladderNext = isLadder && p1Won && this.ladderIdx < this.ladderOpponents.length - 1;
-
-              document.getElementById('victory-trophy')!.classList.toggle('hidden', !ladderDone);
-              document.getElementById('btn-ladder-next')!.classList.toggle('hidden', !ladderNext);
-              document.getElementById('victory-ko-tag')!.textContent = this.lastKO;
-              (document.getElementById('victory-avatar') as HTMLImageElement).src = getFighterPortrait(winner.cfg);
-              document.getElementById('victory-headline')!.textContent = ladderDone
-                ? `${winner.cfg.name.toUpperCase()} IS CHAMPION!`
-                : `${winner.cfg.name.toUpperCase()} WINS!`;
-              document.getElementById('victory-banter')!.textContent = `"${winner.cfg.quote}"`;
-              document.getElementById('victory-score')!.textContent = isLadder
-                ? `Ladder Match ${this.ladderIdx + 1}/5 • ${this.p1Wins} – ${this.p2Wins}`
-                : `Final Score: ${this.p1Wins} – ${this.p2Wins}`;
-              this.showScreen('victory');
+              this.showVictoryScreen();
             } else {
               this.round++;
+              if (this.mode === 'online' && this.online.role === 'host') {
+                this.online.send({ kind: 'EVENT', event: 'ROUND_START', payload: { round: this.round } });
+              }
               this.startRound();
             }
           }
         } else {
-          this.timer = Math.max(0, this.timer - dt);
-          if (this.timer <= 0) {
+          if (this.mode !== 'practice') {
+            this.timer = Math.max(0, this.timer - dt);
+          } else {
+            // Practice mode: auto-refill HP after 1.8s of no hits, optional 100% Super
+            if (this.p2.hp < 100 || this.p1.hp < 100) {
+              if (this.p2.state === 'hitstun' || this.p1.state === 'hitstun') {
+                this.practiceHealTimer = 0;
+              } else {
+                this.practiceHealTimer += dt;
+                if (this.practiceHealTimer >= 1.8) {
+                  this.p1.hp = 100;
+                  this.p2.hp = 100;
+                  this.p2.state = 'idle';
+                }
+              }
+            }
+            if (this.practiceAutoSuper && this.p1.canAct && this.p1.superMeter < 100) {
+              this.p1.superMeter = 100;
+            }
+          }
+          if (this.mode !== 'practice' && this.timer <= 0) {
             this.handleKO(this.p1.hp >= this.p2.hp ? this.p1 : this.p2, this.p1.hp >= this.p2.hp ? this.p2 : this.p1);
+          } else if (this.mode === 'online' && this.online.role === 'guest') {
+            // Guest (P2) sends compact input packets on change or at ~25Hz heartbeat
+            const gIn = this.input.pollP1(false);
+            const pkt: RemoteInputPacket = {
+              left: gIn.left,
+              right: gIn.right,
+              jump: gIn.jump,
+              crouch: gIn.crouch,
+              light: gIn.light,
+              heavy: gIn.heavy,
+              grab: gIn.grab,
+              super: gIn.super,
+            };
+            const str = JSON.stringify(pkt);
+            this.netSendTimer += dt;
+            if (str !== this.lastSentInputStr || this.netSendTimer >= 0.04) {
+              this.lastSentInputStr = str;
+              this.netSendTimer = 0;
+              this.online.send({ kind: 'INPUT', input: pkt });
+            }
           } else {
             const hooks = this.createHooks();
             const p1In = this.input.pollP1(this.mode === 'pvp');
-            const p2In = this.ai ? this.ai.update(dt, this.p2, this.p1, this.projectiles) : this.input.pollP2();
+            const p2In =
+              this.mode === 'online'
+                ? this.buildGuestInput()
+                : this.mode === 'practice'
+                ? this.input.pollP2()
+                : this.ai
+                ? this.ai.update(dt, this.p2, this.p1, this.projectiles)
+                : this.input.pollP2();
             this.p1.update(dt, p1In, this.p2, hooks);
             this.p2.update(dt, p2In, this.p1, hooks);
 
@@ -863,6 +1155,34 @@ export class Game {
               }
             }
             this.syncHUD();
+            // Host (P1) broadcasts compact state snapshots at ~25Hz
+            if (this.mode === 'online' && this.online.role === 'host') {
+              this.netSendTimer += dt;
+              if (this.netSendTimer >= 0.04) {
+                this.netSendTimer = 0;
+                this.online.send({
+                  kind: 'STATE',
+                  p1: {
+                    x: this.p1.x, y: this.p1.y, vx: this.p1.vx, vy: this.p1.vy,
+                    facing: this.p1.facing, state: this.p1.state, stateTimer: this.p1.stateTimer,
+                    hp: this.p1.hp, superMeter: this.p1.superMeter,
+                  },
+                  p2: {
+                    x: this.p2.x, y: this.p2.y, vx: this.p2.vx, vy: this.p2.vy,
+                    facing: this.p2.facing, state: this.p2.state, stateTimer: this.p2.stateTimer,
+                    hp: this.p2.hp, superMeter: this.p2.superMeter,
+                  },
+                  projectiles: this.projectiles.map((pr) => ({
+                    type: pr.type, x: pr.mesh.position.x, y: pr.mesh.position.y, radius: pr.radius, color: pr.color,
+                  })),
+                  timer: this.timer,
+                  round: this.round,
+                  phase: this.phase,
+                  p1Wins: this.p1Wins,
+                  p2Wins: this.p2Wins,
+                });
+              }
+            }
           }
         }
       }

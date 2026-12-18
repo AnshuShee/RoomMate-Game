@@ -172,15 +172,15 @@ export class InputManager {
       s.grab = this.keys.has('KeyR') || this.touchActions.has('grab');
       s.super = this.keys.has('KeyH') || this.keys.has('Space') || this.touchActions.has('super');
     } else {
-      // Single-player: allow WASD or Arrows + F/G/R/H or J/K/I/L/Space
+      // Single-player / Practice: A/D or Arrows move, W/Up jump, S/Down duck, J punch, K kick, F/I/R grab, L/Space super
       s.left = this.keys.has('KeyA') || this.keys.has('ArrowLeft') || this.dpadDirs.has('left');
       s.right = this.keys.has('KeyD') || this.keys.has('ArrowRight') || this.dpadDirs.has('right');
       s.jump = this.keys.has('KeyW') || this.keys.has('ArrowUp') || this.dpadDirs.has('jump');
       s.crouch = this.keys.has('KeyS') || this.keys.has('ArrowDown') || this.dpadDirs.has('crouch');
-      s.light = this.keys.has('KeyJ') || this.keys.has('KeyF') || this.touchActions.has('light');
-      s.heavy = this.keys.has('KeyK') || this.keys.has('KeyG') || this.touchActions.has('heavy');
-      s.grab = this.keys.has('KeyI') || this.keys.has('KeyR') || this.touchActions.has('grab');
-      s.super = this.keys.has('KeyL') || this.keys.has('KeyH') || this.keys.has('Space') || this.touchActions.has('super');
+      s.light = this.keys.has('KeyJ') || this.touchActions.has('light');
+      s.heavy = this.keys.has('KeyK') || this.touchActions.has('heavy');
+      s.grab = this.keys.has('KeyF') || this.keys.has('KeyI') || this.keys.has('KeyR') || this.touchActions.has('grab');
+      s.super = this.keys.has('KeyL') || this.keys.has('Space') || this.touchActions.has('super');
     }
 
     const comboGrab = s.light && s.heavy && (!this.prevP1.light || !this.prevP1.heavy);
