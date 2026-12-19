@@ -97,7 +97,7 @@
           <span class="hint-pill"><b>S</b> Duck</span>
           <span class="hint-pill"><b>J</b> Punch</span>
           <span class="hint-pill"><b>K</b> Kick</span>
-          <span class="hint-pill"><b>F</b> Grab</span>
+          <span class="hint-pill"><b>F</b> Special</span>
           <span class="hint-pill"><b>L</b> Super</span>
         </div>
         <div class="bottom-right-btns">
@@ -120,8 +120,69 @@
       </div>
     </div>
 
+    <!-- SPLASH / BOOT SCREEN -->
+    <div id="screen-boot" class="boot-screen">
+      <div class="boot-inner">
+        <div class="boot-badge">ARCADE EDITION • FAN-MADE HOSTEL BRAWLER</div>
+        <h1 class="boot-title">ROOM 6 <span>BRAWL</span></h1>
+        <p class="boot-credit">Created by Anshu Shee</p>
+        <div class="boot-progress-wrap">
+          <div id="boot-progress-fill" class="boot-progress-fill"></div>
+        </div>
+        <div id="boot-status" class="boot-status">Initializing 3D Arena...</div>
+      </div>
+    </div>
+
+    <!-- FIRST-VISIT ENTERTAINMENT & PARODY DISCLAIMER GATE -->
+    <div id="modal-disclaimer" class="overlay legal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="disc-title">
+      <div class="modal-card glass-panel disclaimer-card">
+        <div class="badge-top">ENTERTAINMENT &amp; PARODY NOTICE</div>
+        <h2 id="disc-title">BEFORE YOU BRAWL</h2>
+        <p class="disclaimer-body">
+          <strong>Room 6 Brawl</strong> is strictly a fan-made comedy game created for fun and friendly entertainment among friends and roommates. All fighting moves, exaggerated “Shakti” powers, visuals, and sound effects are purely fictional parody — with <strong>no real-world violence, harassment, or harm intended</strong>.
+        </p>
+        <label class="disclaimer-mute-row">
+          <input type="checkbox" id="disc-mute-start" />
+          <span>Mute Audio on Start</span>
+        </label>
+        <div class="modal-actions">
+          <button id="btn-disclaimer-accept" class="btn btn-accent">I Understand &amp; Play</button>
+          <button id="btn-disclaimer-legal" class="btn btn-ghost">Privacy &amp; Legal Details</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- SCROLLABLE LEGAL / PRIVACY / AUDIO CREDITS MODAL -->
+    <div id="modal-legal" class="overlay legal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="legal-title">
+      <div class="modal-card glass-panel legal-card">
+        <div class="legal-header">
+          <h2 id="legal-title">PRIVACY, DISCLAIMER &amp; CREDITS</h2>
+          <button id="btn-legal-close" class="btn-small" aria-label="Close">✕ Close</button>
+        </div>
+        <div class="legal-scroll">
+          <section id="legal-sec-privacy">
+            <h3>Privacy &amp; Policy</h3>
+            <ul>
+              <li><strong>No Account Required:</strong> No login, passwords, emails, or personal data collection.</li>
+              <li><strong>Zero Server Storage:</strong> No personal data is stored, tracked, or sold on any central server.</li>
+              <li><strong>PeerJS Multiplayer:</strong> Online Room Code matches connect peer-to-peer via temporary session codes. IP/connection metadata is used solely by WebRTC to keep the live match connected and is never logged by the game.</li>
+              <li><strong>Local Storage:</strong> Your browser stores only local preferences (disclaimer acceptance, mute setting, lighting preset, and local Room 6 win leaderboard).</li>
+            </ul>
+          </section>
+          <section id="legal-sec-disclaimer">
+            <h3>Disclaimer</h3>
+            <p>This game is a non-commercial, fan-made parody created by Anshu Shee for lighthearted entertainment among friends. Characters, props, hostel tropes, and exaggerated “Shakti” powers are fictionalized comedy with zero intent to depict or promote real-world violence, bullying, or harm.</p>
+          </section>
+          <section id="legal-sec-audio">
+            <h3>Audio Credits</h3>
+            <p>Active combat sound effects are procedurally synthesized locally in real time via the Web Audio API (zero bundled MP3s). Any optional custom/meme audio clips added by a player or host are used strictly for non-commercial parody/entertainment; rights holders may contact the developer (Anshu Shee) for attribution or removal.</p>
+          </section>
+        </div>
+      </div>
+    </div>
+
     <!-- TITLE / MODE SELECT -->
-    <div id="screen-title" class="overlay">
+    <div id="screen-title" class="overlay hidden">
       <div class="title-card glass-panel">
         <div class="badge-top">THREE.JS 3D EDITION • HOSTEL ROOM 6</div>
         <h1 class="game-title">ROOM 6 <span>BRAWL 3D</span></h1>
@@ -155,8 +216,16 @@
         </div>
 
         <div class="controls-legend">
-          <div><strong>Solo / vs CPU:</strong> <code>WASD</code> or <code>Arrows</code> Move/Jump/Crouch • Hold Back = Block • <code>J</code>/<code>F</code> Punch • <code>K</code>/<code>G</code> Heavy • <code>I</code>/<code>R</code>/<code>J+K</code> Grab • <code>L</code>/<code>H</code>/<code>Space</code> Super</div>
+          <div><strong>Solo / vs CPU:</strong> <code>WASD</code> or <code>Arrows</code> Move/Jump/Crouch • Hold Back = Block • <code>J</code>/<code>F</code> Punch • <code>K</code>/<code>G</code> Heavy • <code>I</code>/<code>R</code>/<code>F</code> Special • <code>L</code>/<code>H</code>/<code>Space</code> Super</div>
           <div><strong>Local 2P:</strong> P1 = <code>WASD</code> + <code>F</code>/<code>G</code>/<code>R</code>/<code>H</code> • P2 = <code>Arrows</code> + <code>J</code>/<code>K</code>/<code>I</code>/<code>L</code> • <code>Esc</code> Pause • <code>M</code>/<code>N</code> Mute</div>
+        </div>
+        <div class="title-legal-footer">
+          <button class="legal-link" data-open-legal="privacy">Privacy &amp; Policy</button>
+          <span>|</span>
+          <button class="legal-link" data-open-legal="disclaimer">Disclaimer</button>
+          <span>|</span>
+          <button class="legal-link" data-open-legal="audio">Audio Credits</button>
+          <span class="footer-credit">• Created by Anshu Shee</span>
         </div>
       </div>
     </div>
@@ -252,6 +321,13 @@
             </select>
           </label>
           <label class="setting-row">
+            <span>Arena Lighting</span>
+            <select id="select-lighting">
+              <option value="daylight">Daylight</option>
+              <option value="night">Late Night Hostel</option>
+            </select>
+          </label>
+          <label class="setting-row">
             <span>Practice: Auto-Fill Super (100%)</span>
             <input type="checkbox" id="toggle-practice-super" checked />
           </label>
@@ -302,7 +378,7 @@
       <div class="touch-actions">
         <button class="touch-btn act-punch" data-action="light">PUNCH</button>
         <button class="touch-btn act-heavy" data-action="heavy">HEAVY</button>
-        <button class="touch-btn act-grab" data-action="grab">GRAB</button>
+        <button class="touch-btn act-grab" data-action="grab">SPECIAL</button>
         <button class="touch-btn act-super" data-action="super">SUPER</button>
       </div>
     </div>

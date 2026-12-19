@@ -3,7 +3,7 @@ import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment
 import gsap from 'gsap';
 import { ROSTER } from './Roster';
 import { getFighterPortrait } from './PortraitGen';
-import { probeRealPortrait } from './AssetLoader';
+import { preloadAllFighters, probeRealPortrait } from './AssetLoader';
 import { AudioSystem } from './AudioSystem';
 import { Particles3D } from './Particles3D';
 import { PhysicsWorld } from './PhysicsWorld';
@@ -158,6 +158,7 @@ export class Game {
     this.buildRosterUI();
     this.renderLeaderboard();
     this.bindUI();
+    this.bindStartupAndLegal();
     this.bindOnline();
 
     // Probe public/portraits/<id>.png in background
@@ -166,6 +167,9 @@ export class Game {
         this.buildRosterUI();
       }
     });
+
+    // Run splash boot preload (1.2–1.8s minimum + real GLB caching)
+    void this.runBootSequence();
 
     window.addEventListener('resize', () => {
       this.camera.aspect = window.innerWidth / window.innerHeight;
@@ -606,10 +610,123 @@ export class Game {
       this.applyGraphics((e.target as HTMLSelectElement).value as GfxQuality);
     });
 
+    const lightSel = document.getElementById('select-lighting') as HTMLSelectElement | null;
+    if (lightSel) {
+      try {
+        const saved = localStorage.getItem('room6brawl_lighting');
+        if (saved === 'night' || saved === 'daylight') {
+          lightSel.value = saved;
+          this.arena.setLightingPreset(saved);
+        }
+      } catch {}
+      lightSel.addEventListener('change', (e) => {
+        const preset = (e.target as HTMLSelectElement).value === 'night' ? 'night' : 'daylight';
+        this.arena.setLightingPreset(preset);
+        try {
+          localStorage.setItem('room6brawl_lighting', preset);
+        } catch {}
+      });
+    }
+
     window.addEventListener('keydown', (e) => {
-      if (e.code === 'Escape' && this.screen === 'match') this.togglePause();
-      else if (e.code === 'KeyM' || e.code === 'KeyN') toggleMute();
+      const legalModal = document.getElementById('modal-legal');
+      const discModal = document.getElementById('modal-disclaimer');
+      if (e.code === 'Escape') {
+        if (legalModal && !legalModal.classList.contains('hidden')) {
+          legalModal.classList.add('hidden');
+          return;
+        }
+        if (this.screen === 'match') this.togglePause();
+      } else if ((e.code === 'Enter' || e.code === 'Space') && discModal && !discModal.classList.contains('hidden') && (!legalModal || legalModal.classList.contains('hidden'))) {
+        e.preventDefault();
+        (document.getElementById('btn-disclaimer-accept') as HTMLButtonElement | null)?.click();
+      } else if (e.code === 'KeyM' || e.code === 'KeyN') {
+        toggleMute();
+      }
     });
+  }
+
+  private bindStartupAndLegal(): void {
+    const discModal = document.getElementById('modal-disclaimer');
+    const legalModal = document.getElementById('modal-legal');
+    const muteStartEl = document.getElementById('disc-mute-start') as HTMLInputElement | null;
+
+    const openLegal = (sec?: string) => {
+      if (!legalModal) return;
+      legalModal.classList.remove('hidden');
+      gsap.fromTo('.legal-card', { y: 18, opacity: 0 }, { y: 0, opacity: 1, duration: 0.24, ease: 'power2.out', overwrite: 'auto' });
+      if (sec) {
+        const target = document.getElementById(`legal-sec-${sec}`);
+        target?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
+    };
+
+    document.getElementById('btn-disclaimer-accept')?.addEventListener('click', () => {
+      if (muteStartEl?.checked) {
+        this.audio.setMuted(true);
+        const muteCb = document.getElementById('toggle-mute') as HTMLInputElement | null;
+        if (muteCb) muteCb.checked = true;
+        const muteBtn = document.getElementById('btn-mute');
+        if (muteBtn) muteBtn.textContent = '🔇';
+      } else {
+        this.audio.unlock();
+      }
+      try {
+        localStorage.setItem('room6brawl_accepted_v1', 'true');
+      } catch {}
+      discModal?.classList.add('hidden');
+      this.showScreen('title');
+      gsap.fromTo('.title-card', { y: 20, opacity: 0 }, { y: 0, opacity: 1, duration: 0.3, ease: 'power2.out', overwrite: 'auto' });
+    });
+
+    document.getElementById('btn-disclaimer-legal')?.addEventListener('click', () => openLegal('privacy'));
+    document.getElementById('btn-legal-close')?.addEventListener('click', () => legalModal?.classList.add('hidden'));
+    legalModal?.addEventListener('click', (e) => {
+      if (e.target === legalModal) legalModal.classList.add('hidden');
+    });
+    document.querySelectorAll<HTMLElement>('[data-open-legal]').forEach((btn) => {
+      btn.addEventListener('click', () => openLegal(btn.dataset.openLegal));
+    });
+  }
+
+  private async runBootSequence(): Promise<void> {
+    const bootEl = document.getElementById('screen-boot');
+    const fillEl = document.getElementById('boot-progress-fill');
+    const statusEl = document.getElementById('boot-status');
+    const startedAt = performance.now();
+
+    await preloadAllFighters((pct, label) => {
+      if (fillEl) fillEl.style.width = `${pct}%`;
+      if (statusEl) statusEl.textContent = label;
+    });
+
+    const elapsed = performance.now() - startedAt;
+    const minSplashMs = 1250;
+    if (elapsed < minSplashMs) {
+      await new Promise((r) => setTimeout(r, minSplashMs - elapsed));
+    }
+
+    if (bootEl) {
+      gsap.to(bootEl, {
+        opacity: 0,
+        duration: 0.32,
+        ease: 'power2.out',
+        onComplete: () => bootEl.classList.add('hidden'),
+      });
+    }
+
+    let accepted = false;
+    try {
+      accepted = localStorage.getItem('room6brawl_accepted_v1') === 'true';
+    } catch {}
+
+    if (accepted) {
+      this.showScreen('title');
+      gsap.fromTo('.title-card', { y: 18, opacity: 0 }, { y: 0, opacity: 1, duration: 0.3, ease: 'power2.out', overwrite: 'auto' });
+    } else {
+      document.getElementById('modal-disclaimer')?.classList.remove('hidden');
+      gsap.fromTo('.disclaimer-card', { scale: 0.92, opacity: 0 }, { scale: 1, opacity: 1, duration: 0.3, ease: 'back.out(1.4)', overwrite: 'auto' });
+    }
   }
 
   private killAllTweens(): void {
@@ -714,18 +831,12 @@ export class Game {
 
     const p1Cfg = ROSTER[this.p1Pick];
     const p2Cfg = ROSTER[this.p2Pick];
-    const massMap: Record<string, number> = {
-      souvik: 68,
-      atul: 75,
-      arjun: 77,
-      saptak: 72,
-      anshu: 68,
-      rakshit: 74,
-    };
     this.p1 = new Fighter3D(this.scene, p1Cfg, 1, -2.6);
     this.p2 = new Fighter3D(this.scene, p2Cfg, 2, 2.6);
-    this.physics.setFighterMass(1, massMap[p1Cfg.id] ?? 72);
-    this.physics.setFighterMass(2, massMap[p2Cfg.id] ?? 72);
+    this.physics.setFighterMass(1, this.p1.meta.weight);
+    this.physics.setFighterMass(2, this.p2.meta.weight);
+    this.p1.setIntroMode(true);
+    this.p2.setIntroMode(true);
 
     this.timer = 75;
     this.lastHud.p1HpPct = -1;
@@ -928,9 +1039,9 @@ export class Game {
   }
 
   private playSuperCueFX(f: Fighter3D): void {
-    this.superCueTimer = 0.25;
+    this.superCueTimer = 0.28;
     document.getElementById('super-cue-fighter')!.textContent = f.cfg.name.toUpperCase();
-    document.getElementById('super-cue-title')!.textContent = `${f.cfg.superName.toUpperCase()}!`;
+    document.getElementById('super-cue-title')!.textContent = `${f.meta.superMove.title}!`;
     const cueEl = document.getElementById('super-cue')!;
     cueEl.classList.remove('hidden');
 
@@ -979,6 +1090,7 @@ export class Game {
     if (winner === this.p1) this.p1Wins++;
     else this.p2Wins++;
     this.lastKO = winner.cfg.koBanner;
+    winner.setVictoryPose();
     this.showBanner(winner.cfg.koBanner, `${winner.cfg.shortName} WINS THE ROUND!`);
     this.audio.playKOMeme();
     if (this.mode === 'online' && this.online.role === 'host') {
@@ -1129,7 +1241,8 @@ export class Game {
 
     this.camera.position.x += this.shakeOffset.x;
     this.camera.position.y += this.shakeOffset.y;
-    this.camera.lookAt(midX * 0.7, 1.25, 0.2);
+    const lookX = this.phase === 'intro' ? this.camera.position.x : midX * 0.7;
+    this.camera.lookAt(lookX, 1.25, 0.2);
     if (isSuper && this.gfxSetting !== 'low') {
       this.camera.rotation.z = this.p1.state === 'super' ? -0.04 : 0.04;
     }
@@ -1163,19 +1276,42 @@ export class Game {
         const simDt = this.phase === 'ko' ? dt * 0.28 : dt;
         if (this.phase === 'vs') {
           this.phaseTimer += dt;
+          this.p1.updateIntro(dt, this.cachedHooks);
+          this.p2.updateIntro(dt, this.cachedHooks);
           if (this.phaseTimer >= 1.0) {
             document.getElementById('vs-banner')!.classList.add('hidden');
             this.phase = 'intro';
             this.phaseTimer = 0;
-            this.showBanner(`ROUND ${this.round}`, 'GET READY!');
+            this.showBanner(`ROUND ${this.round}`, this.p1.meta.introLabel.toUpperCase());
             this.audio.playRoundStartMeme();
+            // 2.5s GSAP pre-match camera pan: P1 pose -> P2 pose -> main side camera!
+            if (this.gfxSetting !== 'low') {
+              this.cameraCinematicActive = true;
+              const panTl = gsap.timeline({
+                onComplete: () => {
+                  this.cameraCinematicActive = false;
+                },
+              });
+              panTl
+                .to(this.camera.position, { x: this.p1.x * 0.85, y: 1.55, z: 4.3, duration: 0.72, ease: 'power2.inOut' }, 0)
+                .to(this.camera.position, { x: this.p2.x * 0.85, y: 1.55, z: 4.3, duration: 0.78, ease: 'power2.inOut' }, 1.02)
+                .to(this.camera.position, { x: 0, y: 2.2, z: 8.2, duration: 0.62, ease: 'power2.out' }, 1.92);
+              this.activeTimelines.push(panTl);
+            }
           }
         } else if (this.phase === 'intro') {
           this.phaseTimer += dt;
-          if (this.phaseTimer >= 1.0 && document.getElementById('announcement-main')!.textContent !== 'FIGHT!') {
+          this.p1.updateIntro(dt, this.cachedHooks);
+          this.p2.updateIntro(dt, this.cachedHooks);
+          if (this.phaseTimer >= 1.02 && this.phaseTimer < 1.92 && document.getElementById('announcement-sub')!.textContent !== this.p2.meta.introLabel.toUpperCase()) {
+            this.showBanner(this.p2.cfg.shortName, this.p2.meta.introLabel.toUpperCase());
+          } else if (this.phaseTimer >= 1.95 && document.getElementById('announcement-main')!.textContent !== 'FIGHT!') {
             this.showBanner('FIGHT!', '');
             this.audio.playFight();
-          } else if (this.phaseTimer >= 1.7) {
+          } else if (this.phaseTimer >= 2.55) {
+            this.p1.setIntroMode(false);
+            this.p2.setIntroMode(false);
+            this.cameraCinematicActive = false;
             this.phase = 'fight';
             this.phaseTimer = 0;
             this.hideBanner();
@@ -1264,6 +1400,10 @@ export class Game {
               p.mesh.position.x += p.vx * dt;
               p.vy -= p.gravity * dt;
               p.mesh.position.y += p.vy * dt;
+              if (p.spin) {
+                p.mesh.rotation.z -= Math.sign(p.vx || 1) * dt * (p.isSuper ? 18 : 11);
+                p.mesh.rotation.x += dt * 5;
+              }
               if (p.bounces && p.mesh.position.y <= p.radius) {
                 p.mesh.position.y = p.radius;
                 p.vy = Math.abs(p.vy) * 0.72;
@@ -1298,7 +1438,7 @@ export class Game {
                   continue;
                 }
                 if (p.isSuper) p.owner.applySuperDmg(target, hooks, p.dmg, Math.sign(p.vx) * p.knockback);
-                else p.owner.applyHit(target, hooks, p.dmg, Math.sign(p.vx) * p.knockback, 0.25, p.isHeavy, false);
+                else p.owner.applyHit(target, hooks, p.dmg, Math.sign(p.vx) * p.knockback, 0.28, p.isHeavy, false, p.isHeavy ? 2.6 : 0, Boolean(p.wallBounce), false, p.slipperyDur || 0);
                 this.scene.remove(p.mesh);
                 this.projectiles.splice(i, 1);
               }

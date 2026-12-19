@@ -22,6 +22,7 @@ export class Arena3D {
   private motes: DustMote[] = [];
   private lowGraphics = false;
   private superDimActive = false;
+  private lightingPreset: 'daylight' | 'night' = 'daylight';
   private time = 0;
 
   constructor(scene: THREE.Scene) {
@@ -615,12 +616,54 @@ export class Arena3D {
     this.occupiedLight.intensity = active ? 2.2 : 0;
   }
 
+  public setLightingPreset(preset: 'daylight' | 'night'): void {
+    this.lightingPreset = preset;
+    this.applyBaseLighting();
+  }
+
+  public getLightingPreset(): 'daylight' | 'night' {
+    return this.lightingPreset;
+  }
+
+  private applyBaseLighting(): void {
+    const isNight = this.lightingPreset === 'night';
+    if (isNight) {
+      this.hemiLight.color.setHex(0xdbeafe);
+      this.hemiLight.groundColor.setHex(0x64748b);
+      this.hemiLight.intensity = 1.15;
+      this.mainLight.color.setHex(0xfff1d6);
+      this.mainLight.intensity = 1.45;
+      this.frontBounce.color.setHex(0xcbd5e1);
+      this.frontBounce.intensity = 0.8;
+      this.duskRim.color.setHex(0x60a5fa);
+      this.duskRim.intensity = 1.15;
+      this.tubeFill.color.setHex(0xfef3c7);
+      this.tubeFill.intensity = 3.4;
+    } else {
+      this.hemiLight.color.setHex(0xfff8eb);
+      this.hemiLight.groundColor.setHex(0xcab59c);
+      this.hemiLight.intensity = 1.65;
+      this.mainLight.color.setHex(0xfff6e0);
+      this.mainLight.intensity = 1.85;
+      this.frontBounce.color.setHex(0xfff4e0);
+      this.frontBounce.intensity = 1.05;
+      this.duskRim.color.setHex(0xfdba74);
+      this.duskRim.intensity = 0.85;
+      this.tubeFill.color.setHex(0xfff3d4);
+      this.tubeFill.intensity = 3.2;
+    }
+  }
+
   setSuperDim(dimmed: boolean, tintHex = 0xfff8eb): void {
     this.superDimActive = dimmed;
-    this.hemiLight.intensity = dimmed ? 0.92 : 1.65;
-    this.hemiLight.color.setHex(dimmed ? tintHex : 0xfff8eb);
-    this.mainLight.intensity = dimmed ? 1.15 : 1.85;
-    this.frontBounce.intensity = dimmed ? 0.62 : 1.05;
+    if (!dimmed) {
+      this.applyBaseLighting();
+      return;
+    }
+    this.hemiLight.intensity = this.lightingPreset === 'night' ? 0.65 : 0.92;
+    this.hemiLight.color.setHex(tintHex);
+    this.mainLight.intensity = this.lightingPreset === 'night' ? 0.9 : 1.15;
+    this.frontBounce.intensity = this.lightingPreset === 'night' ? 0.48 : 0.62;
   }
 
   update(dt: number): void {

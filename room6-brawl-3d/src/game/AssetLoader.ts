@@ -19,8 +19,23 @@ const cutoutCache = new Map<FighterId, FighterCutoutSet>();
 const glbCache = new Map<FighterId, THREE.Group | null>();
 const gltfLoader = new GLTFLoader();
 
-// Fighters that have a real 3D GLB model inside public/models/<id>.glb
-const GLB_FIGHTERS = new Set<FighterId>(['souvik', 'atul', 'arjun', 'anshu', 'saptak']);
+// Fighters that have a real 3D GLB model inside public/models/<id>.glb (ALL 6/6 ROOMMATES COMPLETE!)
+const GLB_FIGHTERS = new Set<FighterId>(['souvik', 'atul', 'arjun', 'anshu', 'saptak', 'rakshit']);
+
+export async function preloadAllFighters(
+  onProgress?: (pct: number, label: string) => void
+): Promise<void> {
+  const ids = Array.from(GLB_FIGHTERS);
+  let done = 0;
+  onProgress?.(8, 'Loading Room 6 Arena...');
+  for (const id of ids) {
+    await loadFighterModel(id);
+    done++;
+    const pct = Math.round(12 + (done / ids.length) * 80);
+    onProgress?.(pct, `Loaded ${id.toUpperCase()} 3D Rig (${done}/${ids.length})`);
+  }
+  onProgress?.(100, 'Ready to Brawl!');
+}
 
 export function loadFighterModel(id: FighterId): Promise<THREE.Group | null> {
   if (!GLB_FIGHTERS.has(id)) return Promise.resolve(null);
@@ -212,10 +227,10 @@ function makeSilhouetteFallbackTexture(cfg: FighterConfig): THREE.CanvasTexture 
 
   // --- SHORTS / WAIST ---
   if (isAnshu || isArjun || isRakshit) {
-    const shortColor = isAnshu ? '#2563EB' : isArjun ? '#111827' : '#334155';
+    const shortColor = isAnshu ? '#2563EB' : isArjun ? '#111827' : '#f1f5f9';
     const sg = ctx.createLinearGradient(170, 390, 340, 495);
-    sg.addColorStop(0, shadeHex(shortColor, 1.25));
-    sg.addColorStop(1, shadeHex(shortColor, 0.72));
+    sg.addColorStop(0, shadeHex(shortColor, 1.1));
+    sg.addColorStop(1, shadeHex(shortColor, 0.85));
     ctx.fillStyle = sg;
     ctx.strokeStyle = outline;
     ctx.lineWidth = 8;
@@ -223,10 +238,18 @@ function makeSilhouetteFallbackTexture(cfg: FighterConfig): THREE.CanvasTexture 
     ctx.roundRect(172, 392, 168, 92, 20);
     ctx.fill();
     ctx.stroke();
-    // Side athletic stripe
-    ctx.fillStyle = isArjun ? '#ef4444' : '#ffffff';
-    ctx.fillRect(184, 400, 10, 74);
-    ctx.fillRect(318, 400, 10, 74);
+    // Side athletic stripes (Rakshit: white shorts with close-set grey side stripes!)
+    if (isRakshit) {
+      ctx.fillStyle = '#64748b';
+      ctx.fillRect(182, 400, 7, 74);
+      ctx.fillRect(194, 400, 7, 74);
+      ctx.fillRect(311, 400, 7, 74);
+      ctx.fillRect(323, 400, 7, 74);
+    } else {
+      ctx.fillStyle = isArjun ? '#ef4444' : '#ffffff';
+      ctx.fillRect(184, 400, 10, 74);
+      ctx.fillRect(318, 400, 10, 74);
+    }
   }
 
   // --- BACK ARM ---
@@ -323,14 +346,16 @@ function makeSilhouetteFallbackTexture(cfg: FighterConfig): THREE.CanvasTexture 
     ctx.fillStyle = '#dcfce7';
     ctx.fillRect(244, 216, 24, 54);
   } else if (isRakshit) {
-    // White towel draped across shoulder + diagonal coiled hose vibe
-    ctx.fillStyle = '#f8fafc';
+    // Blue towel draped across shoulder (dark tee underneath!)
+    ctx.fillStyle = '#0ea5e9';
     ctx.strokeStyle = outline;
     ctx.lineWidth = 6;
     ctx.beginPath();
-    ctx.roundRect(178, 208, 42, 148, 12);
+    ctx.roundRect(176, 208, 46, 152, 12);
     ctx.fill();
     ctx.stroke();
+    ctx.fillStyle = '#bae6fd';
+    ctx.fillRect(182, 336, 34, 8);
   }
 
   // Rim highlight along left torso edge

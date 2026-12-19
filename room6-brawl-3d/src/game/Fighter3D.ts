@@ -5,6 +5,7 @@ import type { Particles3D } from './Particles3D';
 import type { PhysicsWorld } from './PhysicsWorld';
 import { loadFighterCutouts, loadFighterModel, type FighterCutoutSet } from './AssetLoader';
 import type { FighterSnapshot } from './OnlineManager';
+import { ARENA_HALF_WIDTH, FIGHTERS_3D, type Fighter3DMeta, type ProjectileKind } from './fighters';
 
 export interface FighterInput {
   left: boolean;
@@ -23,9 +24,9 @@ export interface FighterInput {
 }
 
 export interface Projectile3D {
-  mesh: THREE.Mesh;
+  mesh: THREE.Object3D;
   owner: Fighter3D;
-  type: 'hex_orb' | 'cricket_bouncer' | 'helicopter_six' | 'anshu_curve' | 'top_bins_rocket' | 'jet_spray';
+  type: ProjectileKind;
   vx: number;
   vy: number;
   gravity: number;
@@ -36,6 +37,9 @@ export interface Projectile3D {
   isHeavy: boolean;
   isSuper: boolean;
   color: number;
+  spin?: boolean;
+  slipperyDur?: number;
+  wallBounce?: boolean;
 }
 
 export interface GameHooks {
@@ -56,6 +60,7 @@ export interface GameHooks {
 }
 
 export type FighterState =
+  | 'intro'
   | 'idle'
   | 'walk'
   | 'jump'
@@ -64,9 +69,13 @@ export type FighterState =
   | 'light'
   | 'heavy'
   | 'grab'
+  | 'special'
   | 'super'
   | 'hitstun'
-  | 'ko';
+  | 'knockdown'
+  | 'frozen'
+  | 'ko'
+  | 'victory';
 
 interface Afterimage {
   mesh: THREE.Mesh;
@@ -74,18 +83,17 @@ interface Afterimage {
 }
 
 export const MAX_HP = 180;
-const GRAVITY = 24;
-const JUMP_VEL = 9.4;
-const GROUND_ACCEL = 42;
+const GROUND_ACCEL = 44;
 const GROUND_FRICTION = 30;
 const AIR_ACCEL = 16;
 const SLIDE_FRICTION = 10;
-const STAGE_MIN_X = -6.8;
-const STAGE_MAX_X = 6.8;
+const STAGE_MIN_X = -ARENA_HALF_WIDTH;
+const STAGE_MAX_X = ARENA_HALF_WIDTH;
 const FREEZE_TINT = new THREE.Color(0x64748b);
 
 export class Fighter3D {
   public readonly cfg: FighterConfig;
+  public readonly meta: Fighter3DMeta;
   public readonly id: FighterId;
   public readonly playerNum: 1 | 2;
   public readonly group = new THREE.Group();
@@ -104,11 +112,13 @@ export class Fighter3D {
   public stateDuration = 0;
   public blockStartTimer = 0;
   public speedBoostTimer = 0;
+  public slipperyTimer = 0;
   public superFrozen = false;
   public freezeTimer = 0;
   public invincible = false;
 
   private attackHitApplied = false;
+  private specialHitsDone = 0;
   private superPhase = 0;
   private superHitsDone = 0;
   private comboCount = 0;
@@ -130,6 +140,10 @@ export class Fighter3D {
   private wallBounceReady = false;
   private slideDustTimer = 0;
   private gravityScale = 1;
+  private introGroup = new THREE.Group();
+  private introProp: THREE.Object3D | null = null;
+  private introRing: THREE.Mesh | null = null;
+  private introParticleTimer = 0;
 
   private spriteMesh!: THREE.Mesh;
   private spriteMat!: THREE.MeshStandardMaterial;
@@ -185,6 +199,7 @@ export class Fighter3D {
   constructor(scene: THREE.Scene, cfg: FighterConfig, playerNum: 1 | 2, startX: number) {
     this.scene = scene;
     this.cfg = cfg;
+    this.meta = FIGHTERS_3D[cfg.id];
     this.id = cfg.id;
     this.playerNum = playerNum;
     this.x = startX;
@@ -192,6 +207,7 @@ export class Fighter3D {
     this.accentColor.setHex(cfg.color);
 
     this.buildBillboard();
+    this.buildIntroProps();
     this.group.position.set(this.x, 0, 0.4);
     scene.add(this.group);
     scene.add(this.vfxGroup);
@@ -218,12 +234,13 @@ export class Fighter3D {
       model.getObjectByName('Arjun_Body') ??
       model.getObjectByName('Anshu_Body') ??
       model.getObjectByName('Saptak_Body') ??
+      model.getObjectByName('Rakshit_Body') ??
       model;
     model.updateMatrixWorld(true);
     const fullBox = new THREE.Box3().setFromObject(model);
     const bodyBox = new THREE.Box3().setFromObject(bodyNode);
     const rawHeight = Math.max(0.01, bodyBox.max.y - bodyBox.min.y || fullBox.max.y - fullBox.min.y);
-    const targetHeight = this.id === 'atul' ? 2.18 : this.id === 'arjun' ? 2.14 : this.id === 'saptak' ? 2.13 : this.id === 'anshu' ? 2.10 : 2.12;
+    const targetHeight = this.meta.scaleHeight;
     const scale = targetHeight / rawHeight;
 
     model.scale.setScalar(scale);
@@ -231,7 +248,7 @@ export class Fighter3D {
     const scaledBodyBox = new THREE.Box3().setFromObject(bodyNode);
     const bodyCenterX = (scaledBodyBox.min.x + scaledBodyBox.max.x) * 0.5;
     const bodyCenterZ = (scaledBodyBox.min.z + scaledBodyBox.max.z) * 0.5;
-    model.position.set(-bodyCenterX, -scaledBodyBox.min.y, -bodyCenterZ);
+    model.position.set(-bodyCenterX, -scaledBodyBox.min.y + this.meta.yOffset, -bodyCenterZ);
 
     const root = new THREE.Group();
     root.add(model);
@@ -266,7 +283,7 @@ export class Fighter3D {
       }
       if (obj instanceof THREE.Mesh) {
         obj.castShadow = true;
-        obj.receiveShadow = true;
+        obj.receiveShadow = false; // Lightweight for low-end GPUs
         const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
         const cloned = mats.map((m) => {
           const c = m.clone();
@@ -567,14 +584,186 @@ export class Fighter3D {
     this.superMeter = Math.min(100, this.superMeter + amount);
   }
 
+  private buildIntroProps(): void {
+    this.introGroup.visible = false;
+    this.group.add(this.introGroup);
+
+    // Lightweight glowing ground aura ring for all fighters during pre-match intro
+    const ringGeo = new THREE.RingGeometry(0.55, 0.85, 24);
+    const ringMat = new THREE.MeshBasicMaterial({
+      color: this.meta.introAuraColor,
+      transparent: true,
+      opacity: 0.72,
+      side: THREE.DoubleSide,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    const ring = new THREE.Mesh(ringGeo, ringMat);
+    ring.rotation.x = -Math.PI / 2;
+    ring.position.y = 0.04;
+    this.introRing = ring;
+    this.introGroup.add(ring);
+
+    // Signature floating 3D intro prop per roommate (zero allocation during match!)
+    if (this.id === 'souvik') {
+      this.introProp = this.makeMiniSkullMesh(0xa855f7, 0.22);
+      this.introProp.position.set(0.6, 1.35, 0.25);
+      this.introGroup.add(this.introProp);
+    } else if (this.id === 'anshu') {
+      this.introProp = this.makeFootballMesh(0.22, false);
+      this.introProp.position.set(0.45, 0.28, 0.35);
+      this.introGroup.add(this.introProp);
+    } else if (this.id === 'saptak') {
+      this.introProp = this.makeCricketBallMesh(0.14, false);
+      this.introProp.position.set(-0.55, 1.15, 0.32);
+      this.introGroup.add(this.introProp);
+    }
+  }
+
+  public setIntroMode(active: boolean): void {
+    this.introGroup.visible = active;
+    if (active) {
+      this.state = 'intro';
+      this.stateTimer = 0;
+      this.vx = 0;
+      this.vy = 0;
+    } else if (this.state === 'intro') {
+      this.state = 'idle';
+      this.stateTimer = 0;
+    }
+  }
+
+  public updateIntro(dt: number, hooks: GameHooks): void {
+    this.animTime += dt;
+    this.stateTimer += dt;
+    this.introParticleTimer -= dt;
+    if (this.introRing) {
+      const pulse = 0.92 + Math.sin(this.animTime * 5.2) * 0.16;
+      this.introRing.scale.setScalar(pulse);
+      this.introRing.rotation.z += dt * 1.4;
+      if (this.id === 'souvik') {
+        this.introRing.position.y = 0.06 + (this.animTime * 0.45) % 0.9;
+      }
+    }
+    if (this.introProp) {
+      if (this.id === 'souvik') {
+        const a = this.animTime * 2.8;
+        this.introProp.position.set(Math.cos(a) * 0.72, 1.32 + Math.sin(a * 1.6) * 0.12, Math.sin(a) * 0.52);
+        this.introProp.rotation.y = a + Math.PI;
+      } else if (this.id === 'anshu') {
+        this.introProp.position.y = 0.22 + Math.abs(Math.sin(this.animTime * 5.8)) * 0.28;
+        this.introProp.rotation.x += dt * 7.5;
+        this.introProp.rotation.z += dt * 4.2;
+      } else if (this.id === 'saptak') {
+        const a = this.animTime * 3.1;
+        this.introProp.position.set(-0.48 + Math.cos(a) * 0.28, 1.12 + Math.sin(a * 2) * 0.14, 0.28 + Math.sin(a) * 0.22);
+        this.introProp.rotation.y += dt * 8;
+      }
+    }
+    if (this.introParticleTimer <= 0) {
+      this.introParticleTimer = this.id === 'arjun' || this.id === 'rakshit' ? 0.26 : 0.42;
+      if (this.id === 'arjun') {
+        hooks.particles.burst(this.x + this.facing * 0.48, 1.32, 0.48, 0xf87171, 3, 2.2);
+      } else if (this.id === 'rakshit') {
+        hooks.particles.spawnStreaks(this.x + this.facing * 0.55, 1.0, 0.48, 0x67e8f9, this.facing, 3, 3.8);
+      } else if (this.id === 'atul') {
+        hooks.particles.burst(this.x, 0.08, 0.42, 0xfb923c, 3, 2.0);
+      }
+    }
+    this.animateBillboard();
+  }
+
+  public setVictoryPose(): void {
+    this.clearFreeze();
+    this.clearVFX();
+    this.invincible = false;
+    this.introGroup.visible = false;
+    this.state = 'victory';
+    this.stateTimer = 0;
+    this.vx = 0;
+    this.vy = 0;
+  }
+
+  private makeMiniSkullMesh(color: number, scale = 0.26): THREE.Group {
+    const g = new THREE.Group();
+    const cranium = new THREE.Mesh(
+      new THREE.SphereGeometry(scale, 10, 10),
+      new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.92 })
+    );
+    const jaw = new THREE.Mesh(
+      new THREE.BoxGeometry(scale * 0.9, scale * 0.65, scale * 0.85),
+      new THREE.MeshBasicMaterial({ color: 0xe9d5ff })
+    );
+    jaw.position.set(0, -scale * 0.58, scale * 0.14);
+    const eyeMat = new THREE.MeshBasicMaterial({ color: 0x1e1b4b });
+    const eyeL = new THREE.Mesh(new THREE.SphereGeometry(scale * 0.22, 6, 6), eyeMat);
+    eyeL.position.set(-scale * 0.34, scale * 0.1, scale * 0.82);
+    const eyeR = eyeL.clone();
+    eyeR.position.x = scale * 0.34;
+    const halo = new THREE.Mesh(
+      new THREE.SphereGeometry(scale * 1.48, 10, 10),
+      new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.34, blending: THREE.AdditiveBlending, depthWrite: false })
+    );
+    g.add(cranium, jaw, eyeL, eyeR, halo);
+    return g;
+  }
+
+  private makeFootballMesh(radius: number, fiery: boolean): THREE.Group {
+    const g = new THREE.Group();
+    const c = document.createElement('canvas');
+    c.width = 128; c.height = 64;
+    const ctx = c.getContext('2d')!;
+    ctx.fillStyle = fiery ? '#dbeafe' : '#f8fafc';
+    ctx.fillRect(0, 0, 128, 64);
+    ctx.fillStyle = fiery ? '#1d4ed8' : '#0f172a';
+    for (let x = 8; x < 128; x += 28) {
+      ctx.beginPath(); ctx.arc(x, 20, 7, 0, Math.PI * 2); ctx.fill();
+      ctx.beginPath(); ctx.arc(x + 14, 46, 7, 0, Math.PI * 2); ctx.fill();
+    }
+    const tex = new THREE.CanvasTexture(c);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    const ball = new THREE.Mesh(
+      new THREE.SphereGeometry(radius, 12, 12),
+      new THREE.MeshStandardMaterial({ map: tex, roughness: 0.42, metalness: 0.08 })
+    );
+    g.add(ball);
+    if (fiery) {
+      const aura = new THREE.Mesh(
+        new THREE.SphereGeometry(radius * 1.55, 12, 12),
+        new THREE.MeshBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.48, blending: THREE.AdditiveBlending, depthWrite: false })
+      );
+      g.add(aura);
+    }
+    return g;
+  }
+
+  private makeCricketBallMesh(radius: number, fiery: boolean): THREE.Group {
+    const g = new THREE.Group();
+    const ball = new THREE.Mesh(
+      new THREE.SphereGeometry(radius, 12, 12),
+      new THREE.MeshStandardMaterial({ color: 0xb91c1c, roughness: 0.34, metalness: 0.12 })
+    );
+    const seam = new THREE.Mesh(
+      new THREE.TorusGeometry(radius * 1.01, radius * 0.09, 6, 18),
+      new THREE.MeshBasicMaterial({ color: 0xfef3c7 })
+    );
+    g.add(ball, seam);
+    if (fiery) {
+      const aura = new THREE.Mesh(
+        new THREE.SphereGeometry(radius * 1.65, 12, 12),
+        new THREE.MeshBasicMaterial({ color: 0xf97316, transparent: true, opacity: 0.55, blending: THREE.AdditiveBlending, depthWrite: false })
+      );
+      g.add(aura);
+    }
+    return g;
+  }
+
   freezeForSuper(duration: number): void {
     this.superFrozen = true;
     this.freezeTimer = duration;
     this.vx = 0;
     this.vy = 0;
-    if (this.state === 'light' || this.state === 'heavy' || this.state === 'grab' || this.state === 'jump') {
-      this.state = this.isGrounded ? 'idle' : 'jump';
-    }
+    this.state = 'frozen';
     this.spriteMat.color.setHex(0x64748b); // Cool darkened freeze tint
     for (const st of this.glbMatStates) {
       st.mat.color.copy(st.origColor).multiply(FREEZE_TINT);
@@ -584,6 +773,9 @@ export class Fighter3D {
   clearFreeze(): void {
     this.superFrozen = false;
     this.freezeTimer = 0;
+    if (this.state === 'frozen') {
+      this.state = this.isGrounded ? 'idle' : 'jump';
+    }
     this.spriteMat.color.setHex(0xffffff);
     for (const st of this.glbMatStates) {
       st.mat.color.copy(st.origColor);
@@ -682,6 +874,7 @@ export class Fighter3D {
       }
     }
     if (this.speedBoostTimer > 0) this.speedBoostTimer -= dt;
+    if (this.slipperyTimer > 0) this.slipperyTimer = Math.max(0, this.slipperyTimer - dt);
 
     // 2-frame white emissive hit-flash or attacker SHAKTI spotlight glow
     if (this.hitWhiteFrames > 0) {
@@ -724,10 +917,22 @@ export class Fighter3D {
       }
     }
 
-    if (this.state === 'ko') {
-      const decel = this.isGrounded ? SLIDE_FRICTION * 0.85 : 1.5;
+    if (this.state === 'victory' || this.state === 'intro') {
+      this.animateBillboard();
+      return;
+    }
+
+    if (this.state === 'ko' || this.state === 'knockdown') {
+      const decel = this.isGrounded ? SLIDE_FRICTION * (this.slipperyTimer > 0 ? 0.45 : 0.85) : 1.5;
       if (Math.abs(this.vx) <= decel * dt) this.vx = 0;
       else this.vx -= Math.sign(this.vx) * decel * dt;
+      if (this.state === 'knockdown') {
+        this.stateTimer += dt;
+        if (this.stateTimer >= this.stateDuration && this.isGrounded) {
+          this.state = 'idle';
+          this.stateTimer = 0;
+        }
+      }
       this.applyPhysics(dt, hooks);
       this.animateBillboard();
       return;
@@ -735,7 +940,7 @@ export class Fighter3D {
 
     if (this.state === 'hitstun') {
       this.stateTimer += dt;
-      const decel = this.isGrounded ? SLIDE_FRICTION : 1.2;
+      const decel = this.isGrounded ? SLIDE_FRICTION * (this.slipperyTimer > 0 ? 0.42 : 1) : 1.2;
       if (Math.abs(this.vx) <= decel * dt) this.vx = 0;
       else this.vx -= Math.sign(this.vx) * decel * dt;
       if (this.stateTimer >= this.stateDuration && this.isGrounded) {
@@ -745,6 +950,13 @@ export class Fighter3D {
         this.state = 'jump';
         this.stateTimer = 0;
       }
+      this.applyPhysics(dt, hooks);
+      this.animateBillboard();
+      return;
+    }
+
+    if (this.state === 'special') {
+      this.updateSpecialState(dt, opponent, hooks);
       this.applyPhysics(dt, hooks);
       this.animateBillboard();
       return;
@@ -795,11 +1007,7 @@ export class Fighter3D {
     if ((input.justGrab || this.bufferedAction === 'grab') && this.isGrounded) {
       this.bufferedAction = null;
       this.bufferTimer = 0;
-      this.state = 'grab';
-      this.stateTimer = 0;
-      this.stateDuration = 0.34;
-      this.attackHitApplied = false;
-      this.vx = this.facing * 1.8;
+      this.startSpecial(hooks);
       return;
     }
 
@@ -822,6 +1030,7 @@ export class Fighter3D {
     const opponentAttacking =
       opponent.state === 'light' ||
       opponent.state === 'heavy' ||
+      opponent.state === 'special' ||
       opponent.state === 'super' ||
       opponent.state === 'grab';
     if (holdingBack && opponentAttacking && Math.abs(opponent.x - this.x) < 4.5 && this.isGrounded) {
@@ -842,10 +1051,11 @@ export class Fighter3D {
       return;
     }
 
-    const spd = this.cfg.speed * (this.speedBoostTimer > 0 ? 1.35 : 1);
+    const spd = this.meta.walkSpeed * (this.speedBoostTimer > 0 ? 1.35 : 1);
     const targetVx = input.left && !input.right ? -spd : input.right && !input.left ? spd : 0;
     if (this.isGrounded) {
-      const rate = targetVx !== 0 ? GROUND_ACCEL : GROUND_FRICTION;
+      const fric = this.slipperyTimer > 0 ? GROUND_FRICTION * 0.42 : GROUND_FRICTION;
+      const rate = targetVx !== 0 ? GROUND_ACCEL : fric;
       if (Math.abs(targetVx - this.vx) <= rate * dt) this.vx = targetVx;
       else this.vx += Math.sign(targetVx - this.vx) * rate * dt;
     } else {
@@ -861,7 +1071,7 @@ export class Fighter3D {
     if ((input.justJump || this.bufferedAction === 'jump') && this.isGrounded) {
       this.bufferedAction = null;
       this.bufferTimer = 0;
-      this.vy = JUMP_VEL;
+      this.vy = this.meta.jumpForce;
       // Carry forward dash momentum cleanly into jump!
       this.vx *= 1.12;
       this.state = 'jump';
@@ -898,9 +1108,9 @@ export class Fighter3D {
     this.skullLagX += this.skullLagVx * dt;
     this.skullLagY += this.skullLagVy * dt;
 
-    // Integrate motion with per-move gravity scale
+    // Integrate motion with per-fighter gravity & per-move gravity scale
     this.x += this.vx * dt;
-    this.vy -= GRAVITY * this.gravityScale * dt;
+    this.vy -= this.meta.gravity * this.gravityScale * dt;
     this.y += this.vy * dt;
 
     // Trailing dust puffs when sliding fast across the tiled hostel floor
@@ -1026,17 +1236,19 @@ export class Fighter3D {
     const isArjun = this.id === 'arjun';
     const isAnshu = this.id === 'anshu';
     const isSaptak = this.id === 'saptak';
+    const isRakshit = this.id === 'rakshit';
 
     // Default athletic fighting guard targets (model-space radians)
-    let spineP = isArjun ? 0.14 : isAnshu ? 0.08 : isSaptak ? 0.10 : 0.06, spineY = 0, spineR = 0;
-    let chestP = isArjun ? 0.08 : isAnshu ? 0.05 : isSaptak ? 0.06 : 0.04, chestY = isArjun ? -0.22 : isAnshu ? -0.10 : isSaptak ? -0.24 : -0.14, chestR = 0;
-    let headP = -0.08, headY = isArjun ? 0.22 : isAnshu ? 0.10 : isSaptak ? 0.24 : 0.14, headR = 0;
+    let spineP = isArjun ? 0.14 : isAnshu ? 0.08 : isSaptak ? 0.10 : isRakshit ? 0.07 : 0.06, spineY = 0, spineR = 0;
+    let chestP = isArjun ? 0.08 : isAnshu ? 0.05 : isSaptak ? 0.06 : isRakshit ? 0.04 : 0.04;
+    let chestY = isArjun ? -0.22 : isAnshu ? -0.10 : isSaptak ? -0.24 : isRakshit ? -0.16 : -0.14, chestR = 0;
+    let headP = -0.08, headY = isArjun ? 0.22 : isAnshu ? 0.10 : isSaptak ? 0.24 : isRakshit ? 0.16 : 0.14, headR = 0;
 
-    // Right arm (Arjun: tight boxer guard; Atul: Bhala; Anshu: footballer balance; Saptak: bat ready stance; Souvik: mystic)
-    let uaRP = isAtul ? -0.45 : isArjun ? -0.82 : isAnshu ? -0.34 : isSaptak ? -0.48 : -0.58;
+    // Right arm (Rakshit: chrome jet spray aimed slightly forward!)
+    let uaRP = isAtul ? -0.45 : isArjun ? -0.82 : isAnshu ? -0.34 : isSaptak ? -0.48 : isRakshit ? -0.68 : -0.58;
     let uaRY = isArjun ? 0.22 : 0.12;
-    let uaRR = isAtul ? -0.14 : isAnshu ? -0.28 : isSaptak ? -0.16 : -0.12;
-    let faRP = isAtul ? -0.35 : isArjun ? -1.42 : isAnshu ? -0.68 : isSaptak ? -0.62 : -0.95, faRY = 0, faRR = 0;
+    let uaRR = isAtul ? -0.14 : isAnshu ? -0.28 : isSaptak ? -0.16 : isRakshit ? -0.10 : -0.12;
+    let faRP = isAtul ? -0.35 : isArjun ? -1.42 : isAnshu ? -0.68 : isSaptak ? -0.62 : isRakshit ? -0.48 : -0.95, faRY = 0, faRR = 0;
     let haRP = isAtul ? 0.18 : isSaptak ? -0.24 : 0, haRY = 0, haRR = 0;
 
     // Left arm (high boxer guard / footballer balance / cricket lead hand)
@@ -1050,7 +1262,7 @@ export class Fighter3D {
     let thLP = 0.16, thLR = 0.04, shLP = 0.18, ftLP = -0.12;
     let blendSpeed = 14;
 
-    if (this.state === 'ko') {
+    if (this.state === 'ko' || this.state === 'knockdown') {
       // Fall cleanly BACKWARD away from the strike!
       rotZ = this.facing * (Math.PI / 2);
       offsetY = 0.22;
@@ -1059,6 +1271,47 @@ export class Fighter3D {
       uaRP = -0.8; uaRR = -0.6; uaLP = -0.7; uaLR = 0.6;
       thRP = -0.3; shRP = 0.45; thLP = 0.25; shLP = 0.2;
       blendSpeed = 10;
+    } else if (this.state === 'victory') {
+      // Celebratory winning bounce pose!
+      const hop = Math.abs(Math.sin(this.animTime * 5.2));
+      offsetY = hop * 0.16;
+      spineP = -0.10; chestP = -0.08; headP = -0.12;
+      uaRP = -2.25; uaRR = -0.35; faRP = -0.25;
+      uaLP = -2.18; uaLR = 0.35; faLP = -0.25;
+      thRP = -0.24; shRP = 0.32; thLP = 0.22; shLP = 0.22;
+      blendSpeed = 14;
+    } else if (this.state === 'intro') {
+      // Unique 2.5s pre-match intro poses matching each roommate's personality!
+      if (this.id === 'souvik') {
+        hipDropY = -0.14; spineP = 0.18; chestY = -0.24;
+        uaRP = -0.78 + Math.sin(this.animTime * 3) * 0.1; faRP = -0.72;
+        uaLP = -0.64; faLP = -0.95;
+      } else if (isAtul) {
+        hipDropY = -0.08; thRP = -0.32; thLP = 0.32;
+        chestY = Math.sin(this.animTime * 2.5) * 0.12;
+        uaRP = -0.62; faRP = -0.32; haRP = 0.35;
+      } else if (isAnshu) {
+        const bounce = Math.abs(Math.sin(this.animTime * 6.0));
+        offsetY = bounce * 0.12; spineP = 0.14;
+        thRP = -0.24 * bounce; shRP = 0.42 * bounce;
+        uaRP = -0.35; uaRR = -0.35; uaLP = -0.35; uaLR = 0.35;
+      } else if (isArjun) {
+        const weave = Math.sin(this.animTime * 8.5);
+        hipDropY = -0.08 + Math.abs(weave) * 0.04;
+        chestY = weave * 0.28;
+        uaRP = weave > 0 ? -1.42 : -0.82; faRP = weave > 0 ? -0.15 : -1.42;
+        uaLP = weave <= 0 ? -1.42 : -0.82; faLP = weave <= 0 ? -0.15 : -1.42;
+      } else if (isSaptak) {
+        const tap = Math.sin(this.animTime * 5.2);
+        hipDropY = -0.10; spineP = 0.16; chestY = -0.32;
+        uaRP = -0.52; faRP = -0.55; haRP = -0.35 + tap * 0.25;
+      } else if (isRakshit) {
+        const bounce = Math.abs(Math.sin(this.animTime * 4.8));
+        offsetY = bounce * 0.08;
+        chestY = -0.14;
+        uaRP = -1.28; faRP = -0.18; // Relaxed bounce aiming chrome jet spray forward!
+      }
+      blendSpeed = 14;
     } else if (this.state === 'crouch') {
       hipDropY = -0.26;
       spineP = 0.34; chestP = 0.18; headP = -0.28;
@@ -1085,7 +1338,32 @@ export class Fighter3D {
       uaLP = -0.45; uaLR = 0.55 * stunLeft;
       thRP = -0.22; shRP = 0.35; thLP = 0.28; shLP = 0.32;
       blendSpeed = 26;
-    } else if (this.state === 'light') {
+    } else if (this.state === 'special' && isRakshit) {
+      // Rakshit's Pressurized Jet Spray: shooting arm locked straight forward with high-pressure micro-recoil!
+      blendSpeed = 24;
+      const jitter = Math.sin(this.animTime * 75) * 0.05;
+      offsetX = -this.facing * 0.06 + jitter * 0.4;
+      spineP = -0.06; chestY = 0.18;
+      uaRP = -1.46 + jitter; faRP = -0.08;
+      uaLP = -0.82; faLP = -1.15;
+      thLP = -0.28; shLP = 0.30; thRP = 0.24; shRP = 0.22;
+    } else if (this.state === 'super' && isRakshit) {
+      // Rakshit's 2-Hour Flush Tsunami: braced wide two-handed turbo beam sweep -> big forward flush wave push!
+      blendSpeed = 18;
+      if (prog < 0.72) {
+        const sweep = Math.sin(this.animTime * 16) * 0.18;
+        const jitter = Math.sin(this.animTime * 72) * 0.04;
+        hipDropY = -0.12; spineP = -0.10; chestY = sweep * 0.7;
+        uaRP = -1.48 + sweep + jitter; faRP = -0.06;
+        uaLP = -1.36 + sweep * 0.6; faLP = -0.18;
+        thLP = -0.38; shLP = 0.42; thRP = 0.32; shRP = 0.24;
+      } else {
+        spineP = 0.26; chestP = 0.16;
+        uaRP = -1.62; faRP = -0.06;
+        uaLP = -1.52; faLP = -0.08;
+        offsetX = this.facing * 0.22;
+      }
+    } else if (this.state === 'light' || this.state === 'special') {
       blendSpeed = 24;
       if (isSaptak) {
         // Saptak's Bat Swing: high back-lift coil -> explosive front-foot cover drive across body!
@@ -1525,9 +1803,16 @@ export class Fighter3D {
     this.shieldMesh.visible = this.state === 'block';
     this.shieldMesh.position.x = this.facing * 0.42;
 
-    if (this.state === 'ko') {
+    if (this.state === 'ko' || this.state === 'knockdown') {
       rotZ = this.facing * (Math.PI / 2); // Fall cleanly backward away from hit
       offsetY = 0.38;
+    } else if (this.state === 'victory') {
+      offsetY = 1.04 + Math.abs(Math.sin(this.animTime * 5.2)) * 0.16;
+      scaleY = 1.04;
+    } else if (this.state === 'intro') {
+      const bounce = Math.abs(Math.sin(this.animTime * 5.0));
+      offsetY = 1.04 + (this.id === 'rakshit' || this.id === 'anshu' ? bounce * 0.1 : bounce * 0.04);
+      rotZ = this.id === 'rakshit' ? -this.facing * 0.12 : 0;
     } else if (this.state === 'crouch') {
       scaleY = 0.72;
       scaleX = 1.1;
@@ -1745,57 +2030,169 @@ export class Fighter3D {
   }
 
   private startLight(hooks: GameHooks): void {
+    const mv = this.meta.light;
     this.state = 'light';
     this.stateTimer = 0;
-    this.stateDuration = this.id === 'arjun' ? 0.22 : 0.28;
+    this.stateDuration = mv.startup + mv.active + mv.recovery;
     this.attackHitApplied = false;
     // Per-fighter forward step / snap impulse on Light attack
     if (this.id === 'atul') {
-      this.vx = this.facing * 2.8;
+      this.vx = this.facing * 3.1;
       hooks.audio.playSpearWhoosh();
     } else if (this.id === 'arjun') {
-      this.vx = this.facing * 2.6;
+      this.vx = this.facing * 3.0;
     } else if (this.id === 'saptak') {
-      this.vx = this.facing * 2.4;
+      this.vx = this.facing * 2.5;
       hooks.audio.playBatCrack();
     } else if (this.id === 'anshu') {
-      this.vx = this.facing * 2.2;
+      this.vx = this.facing * 3.2; // Dash-in low kick
       hooks.audio.playFootballKick();
     } else if (this.id === 'rakshit') {
-      this.vx = this.facing * 3.1; // Door slam forward barge
+      this.vx = this.facing * 3.2; // Quick slap/whip tilt
     } else {
-      this.vx = this.facing * 1.4;
+      this.vx = this.facing * 2.0;
+      hooks.audio.playHexHum();
     }
   }
 
   private startHeavy(hooks: GameHooks): void {
+    const mv = this.meta.heavy;
     this.state = 'heavy';
     this.stateTimer = 0;
-    this.stateDuration = 0.45;
+    this.stateDuration = mv.startup + mv.active + mv.recovery;
     this.attackHitApplied = false;
-    // Per-fighter heavy attack physics: recoil, lunge, or airborne flip!
     if (this.id === 'souvik') {
-      this.vx = -this.facing * 1.6; // Mystical hex cast recoil
+      this.vx = 0;
       hooks.audio.playHexHum();
+      hooks.particles.spawnShockwave(this.x, 0.25, 0.4, 0x8b5cf6, 0.4, 2.8, 0.35);
     } else if (this.id === 'atul') {
-      this.vx = this.facing * 4.2; // Forward sweeping spear lunge
+      this.vx = this.facing * 4.4;
+      if (this.isGrounded) this.vy = 4.2; // Hop-up overhead Bhala slam!
       hooks.audio.playSpearWhoosh();
     } else if (this.id === 'arjun') {
-      this.vx = this.facing * 4.6; // Driving bare-knuckle hook
+      this.vx = this.facing * 3.6;
+      if (this.isGrounded) this.vy = 5.4; // Rising vertical uppercut pop!
     } else if (this.id === 'saptak') {
-      this.vx = -this.facing * 1.5; // Bouncer hop-back follow-through
-      if (this.isGrounded) this.vy = 2.8;
+      this.vx = this.facing * 3.4; // Full 360° helicopter swing drive
       hooks.audio.playBatCrack();
     } else if (this.id === 'anshu') {
       if (this.isGrounded) {
-        this.vy = 6.8; // High airborne bicycle-kick arc!
-        this.vx = this.facing * 4.2;
+        this.vy = 7.4; // Mid-air spinning flip-kick!
+        this.vx = this.facing * 4.6;
       }
       hooks.audio.playFootballKick();
     } else if (this.id === 'rakshit') {
-      this.vx = -this.facing * 2.4; // Real pressurized water-jet recoil pushback!
-      hooks.audio.playJetSpray(0.26);
+      this.vx = this.facing * 2.4;
+      hooks.audio.playJetSpray(0.24);
     }
+  }
+
+  private startSpecial(hooks: GameHooks): void {
+    const mv = this.meta.special;
+    this.state = 'special';
+    this.stateTimer = 0;
+    this.stateDuration = mv.startup + mv.active + mv.recovery;
+    this.attackHitApplied = false;
+    this.specialHitsDone = 0;
+
+    if (this.id === 'souvik') {
+      this.vx = -this.facing * 1.4;
+      hooks.audio.playHexHum();
+    } else if (this.id === 'atul') {
+      this.vx = this.facing * 11.5; // High-speed lunging Bhala charge!
+      hooks.audio.playSpearWhoosh();
+    } else if (this.id === 'anshu') {
+      this.vx = -this.facing * 1.2;
+      hooks.audio.playFootballKick();
+    } else if (this.id === 'arjun') {
+      this.vx = this.facing * 7.8; // Low duck-dash forward into 3-hit flurry!
+    } else if (this.id === 'saptak') {
+      this.vx = -this.facing * 1.4;
+      if (this.isGrounded) this.vy = 2.4;
+      hooks.audio.playBatCrack();
+    } else if (this.id === 'rakshit') {
+      this.vx = -this.facing * 2.4;
+      hooks.audio.playJetSpray(0.32);
+    }
+  }
+
+  private hitsAABB(opponent: Fighter3D, hb: { offsetX: number; offsetY: number; width: number; height: number }): boolean {
+    const cx = this.x + this.facing * hb.offsetX;
+    const cy = this.y + hb.offsetY;
+    const oppCx = opponent.x;
+    const oppCy = opponent.y + this.meta.scaleHeight * 0.48;
+    const oppW = 0.85;
+    const oppH = 1.95;
+    return (
+      Math.abs(cx - oppCx) <= (hb.width + oppW) * 0.5 &&
+      Math.abs(cy - oppCy) <= (hb.height + oppH) * 0.5
+    );
+  }
+
+  private updateSpecialState(dt: number, opponent: Fighter3D, hooks: GameHooks): void {
+    this.stateTimer += dt;
+    const mv = this.meta.special;
+    const inActive = this.stateTimer >= mv.startup && this.stateTimer <= mv.startup + mv.active;
+
+    if (this.id === 'atul' && inActive) {
+      this.vx = this.facing * 11.5;
+      if (!this.attackHitApplied && this.hitsAABB(opponent, mv.hitbox)) {
+        this.attackHitApplied = true;
+        this.applyHit(opponent, hooks, mv.dmg, mv.knockbackX * this.facing, mv.hitstun, true, false, mv.knockbackY, mv.wallBounce, mv.groundBounce, 0);
+        hooks.particles.spawnShockwave(opponent.x, opponent.y + 1.1, 0.4, 0xfb923c, 0.4, 2.2, 0.28);
+      }
+    } else if (this.id === 'arjun' && inActive) {
+      // Rapid 3-hit flurry burst!
+      const times = [mv.startup + 0.02, mv.startup + 0.12, mv.startup + 0.22];
+      if (this.specialHitsDone < times.length && this.stateTimer >= times[this.specialHitsDone]) {
+        const idx = this.specialHitsDone++;
+        this.vx = this.facing * 4.2;
+        if (this.hitsAABB(opponent, mv.hitbox)) {
+          const isLast = idx === 2;
+          this.applyHit(opponent, hooks, mv.dmg, (isLast ? 5.8 : 2.2) * this.facing, mv.hitstun, isLast, false, isLast ? 4.4 : 0.8, isLast, isLast, 0);
+        }
+      }
+    } else if (!this.attackHitApplied && this.stateTimer >= mv.startup) {
+      this.attackHitApplied = true;
+      const pCfg = this.meta.projectile;
+      if (pCfg) {
+        this.spawnProjectileFromCfg(pCfg, hooks, this.id === 'anshu' ? 0.45 : 1.08);
+        if (this.id === 'rakshit') {
+          hooks.particles.burst(this.x + this.facing * 0.85, 1.05, 0.45, 0xcffafe, 10, 4.0);
+          hooks.particles.spawnFloorMark(this.x + this.facing * 1.6, 0.4, 0x38bdf8, 1.1);
+        }
+      }
+    } else if (this.isGrounded) {
+      this.vx *= Math.pow(0.05, dt);
+    }
+
+    if (this.stateTimer >= this.stateDuration) {
+      this.state = this.isGrounded ? 'idle' : 'jump';
+      this.stateTimer = 0;
+    }
+  }
+
+  private spawnProjectileFromCfg(pCfg: NonNullable<Fighter3DMeta['projectile']>, hooks: GameHooks, spawnY: number): void {
+    hooks.spawnProjectile(
+      this.makeProj(
+        pCfg.kind,
+        this.x + this.facing * 0.75,
+        spawnY,
+        this.facing * pCfg.speed,
+        pCfg.vy,
+        pCfg.gravity,
+        pCfg.bounces,
+        pCfg.radius,
+        pCfg.dmg,
+        pCfg.knockback,
+        true,
+        false,
+        pCfg.color,
+        pCfg.kind === 'anshu_football' || pCfg.kind === 'cricket_bouncer',
+        pCfg.slipperyDur,
+        false
+      )
+    );
   }
 
   private updateAttackState(dt: number, opponent: Fighter3D, hooks: GameHooks): void {
@@ -1806,38 +2203,30 @@ export class Fighter3D {
       if (Math.abs(this.vx) <= decel * dt) this.vx = 0;
       else this.vx -= Math.sign(this.vx) * decel * dt;
     }
-    if (!this.attackHitApplied && this.stateTimer / this.stateDuration >= 0.35) {
+    const mv = this.state === 'heavy' ? this.meta.heavy : this.meta.light;
+    const hitStart = this.state === 'grab' ? this.stateDuration * 0.32 : mv.startup;
+    if (!this.attackHitApplied && this.stateTimer >= hitStart) {
       this.attackHitApplied = true;
 
       if (this.state === 'grab') {
-        if (Math.abs(opponent.x - this.x) < 1.55 && Math.abs(opponent.y - this.y) < 1.2) {
+        if (Math.abs(opponent.x - this.x) < 1.6 && Math.abs(opponent.y - this.y) < 1.2) {
           hooks.audio.playGrab();
-          this.applyHit(opponent, hooks, 12, 5.5 * this.facing, 0.35, true, true);
+          this.applyHit(opponent, hooks, 12, 6.2 * this.facing, 0.38, true, true, 4.4, true, true, 0);
           hooks.onNews(`${this.cfg.shortName} GRABS ${opponent.cfg.shortName} AND THROWS THEM ACROSS ROOM 6!`);
         }
       } else if (this.state === 'light') {
-        if (this.id === 'anshu' && Math.abs(opponent.x - this.x) > 1.8) {
-          hooks.spawnProjectile(this.makeProj('anshu_curve', this.x + this.facing * 0.6, 0.55, this.facing * 8.5, 2.2, 6.5, false, 0.22, this.cfg.lightDmg, 3.0, false, false, 0x38bdf8));
-        } else {
-          const reach = 1.65 + this.cfg.reachBonus;
-          if (Math.abs(opponent.x - this.x) <= reach && (opponent.x - this.x) * this.facing >= -0.2 && Math.abs(opponent.y - this.y) < 1.2) {
-            this.applyHit(opponent, hooks, this.cfg.lightDmg, 3.2 * this.facing, 0.2, false, false);
-          }
+        if (this.hitsAABB(opponent, mv.hitbox)) {
+          this.applyHit(opponent, hooks, mv.dmg, mv.knockbackX * this.facing, mv.hitstun, false, false, mv.knockbackY, mv.wallBounce, mv.groundBounce, mv.slipperyDur);
         }
       } else if (this.state === 'heavy') {
         if (this.id === 'souvik') {
-          hooks.spawnProjectile(this.makeProj('hex_orb', this.x + this.facing * 0.7, 1.1, this.facing * 7.8, 0, 0, false, 0.28, this.cfg.heavyDmg, 4.5, true, false, 0xa855f7));
-        } else if (this.id === 'saptak') {
-          hooks.spawnProjectile(this.makeProj('cricket_bouncer', this.x + this.facing * 0.7, 1.1, this.facing * 9.0, -2.5, 14, true, 0.16, this.cfg.heavyDmg, 4.2, true, false, 0xdc2626));
-        } else if (this.id === 'rakshit') {
-          hooks.spawnProjectile(this.makeProj('jet_spray', this.x + this.facing * 0.8, 1.05, this.facing * 11.2, 0, 0, false, 0.25, this.cfg.heavyDmg, 4.8, true, false, 0x67e8f9));
-          hooks.particles.burst(this.x + this.facing * 0.8, 1.05, 0.4, 0xcffafe, 8, 3.5);
-          hooks.particles.spawnFloorMark(this.x + this.facing * 1.4, 0.4, 0x38bdf8, 0.9);
-        } else {
-          const reach = 1.85 + this.cfg.reachBonus;
-          if (Math.abs(opponent.x - this.x) <= reach && (opponent.x - this.x) * this.facing >= -0.2 && Math.abs(opponent.y - this.y) < 1.3) {
-            this.applyHit(opponent, hooks, this.cfg.heavyDmg, 5.2 * this.facing, 0.34, true, false);
-          }
+          hooks.particles.spawnFloorMark(this.x, 0.4, 0x8b5cf6, 1.8);
+          hooks.particles.spawnShockwave(this.x, 0.15, 0.4, 0xc084fc, 0.5, 3.0, 0.38);
+        } else if (this.id === 'atul') {
+          hooks.particles.burst(this.x + this.facing * 1.1, 0.1, 0.4, 0xfbbf24, 8, 3.8);
+        }
+        if (this.hitsAABB(opponent, mv.hitbox)) {
+          this.applyHit(opponent, hooks, mv.dmg, mv.knockbackX * this.facing, mv.hitstun, true, false, mv.knockbackY, mv.wallBounce, mv.groundBounce, mv.slipperyDur);
         }
       }
     }
@@ -1849,7 +2238,7 @@ export class Fighter3D {
   }
 
   private makeProj(
-    type: Projectile3D['type'],
+    type: ProjectileKind,
     x: number,
     y: number,
     vx: number,
@@ -1861,47 +2250,79 @@ export class Fighter3D {
     knockback: number,
     isHeavy: boolean,
     isSuper: boolean,
-    color: number
+    color: number,
+    spin = false,
+    slipperyDur = 0,
+    wallBounce = false
   ): Projectile3D {
-    const geo =
-      type === 'jet_spray'
-        ? new THREE.BoxGeometry(1.1, 0.2, 0.2)
-        : new THREE.SphereGeometry(radius, 12, 12);
-    const mesh = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ color: type === 'jet_spray' ? 0xffffff : color }));
-
-    // Glowing additive halo shell so projectiles pop brightly
-    const haloGeo =
-      type === 'jet_spray'
-        ? new THREE.BoxGeometry(1.28, 0.34, 0.34)
-        : new THREE.SphereGeometry(radius * 1.55, 12, 12);
-    const halo = new THREE.Mesh(
-      haloGeo,
-      new THREE.MeshBasicMaterial({
-        color,
-        transparent: true,
-        opacity: isSuper ? 0.55 : 0.38,
-        blending: THREE.AdditiveBlending,
-        depthWrite: false,
-      })
-    );
-    mesh.add(halo);
+    let mesh: THREE.Object3D;
+    if (type === 'skull_orb') {
+      mesh = this.makeMiniSkullMesh(color, radius);
+    } else if (type === 'anshu_football' || type === 'top_bins_rocket') {
+      mesh = this.makeFootballMesh(radius, isSuper);
+    } else if (type === 'cricket_bouncer' || type === 'helicopter_six') {
+      mesh = this.makeCricketBallMesh(radius, isSuper);
+    } else if (type === 'jet_spray') {
+      const m = new THREE.Mesh(
+        new THREE.BoxGeometry(1.35, 0.24, 0.24),
+        new THREE.MeshBasicMaterial({ color: 0xe0f2fe })
+      );
+      const halo = new THREE.Mesh(
+        new THREE.BoxGeometry(1.55, 0.40, 0.40),
+        new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.45, blending: THREE.AdditiveBlending, depthWrite: false })
+      );
+      m.add(halo);
+      mesh = m;
+    } else {
+      const m = new THREE.Mesh(
+        new THREE.SphereGeometry(radius, 12, 12),
+        new THREE.MeshBasicMaterial({ color })
+      );
+      const halo = new THREE.Mesh(
+        new THREE.SphereGeometry(radius * 1.55, 12, 12),
+        new THREE.MeshBasicMaterial({ color, transparent: true, opacity: isSuper ? 0.55 : 0.38, blending: THREE.AdditiveBlending, depthWrite: false })
+      );
+      m.add(halo);
+      mesh = m;
+    }
 
     mesh.position.set(x, y, 0.4);
     this.scene.add(mesh);
-    return { mesh, owner: this, type, vx, vy, gravity, bounces, radius, dmg, knockback, isHeavy, isSuper, color };
+    return { mesh, owner: this, type, vx, vy, gravity, bounces, radius, dmg, knockback, isHeavy, isSuper, color, spin, slipperyDur, wallBounce };
   }
 
-  applyHit(opponent: Fighter3D, hooks: GameHooks, dmg: number, knockbackX: number, hitstun: number, isHeavy: boolean, bypassBlock: boolean, knockbackY = 0): void {
+  applyHit(
+    opponent: Fighter3D,
+    hooks: GameHooks,
+    dmg: number,
+    knockbackX: number,
+    hitstun: number,
+    isHeavy: boolean,
+    bypassBlock: boolean,
+    knockbackY = 0,
+    wallBounce = false,
+    groundBounce = false,
+    slipperyDur = 0
+  ): void {
     if (opponent.state === 'ko' || opponent.invincible) return;
     const blocked = !bypassBlock && opponent.state === 'block';
-    const finalDmg = blocked ? Math.max(1, Math.round(dmg * 0.3)) : dmg;
+    // Block reduces damage by 80% & pushes attacker away!
+    const finalDmg = blocked ? Math.max(1, Math.round(dmg * 0.2)) : dmg;
+    const slipMult = !blocked && opponent.slipperyTimer > 0 ? 1.55 : 1.0;
 
     opponent.hp = Math.max(0, opponent.hp - finalDmg);
-    opponent.vx = blocked ? knockbackX * 0.38 : knockbackX;
+    opponent.vx = (blocked ? knockbackX * 0.35 : knockbackX * slipMult);
+    if (blocked) {
+      this.vx = -Math.sign(knockbackX || this.facing) * 2.1; // Push attacker back on block!
+    }
+    if (!blocked && slipperyDur > 0) {
+      opponent.slipperyTimer = Math.max(opponent.slipperyTimer, slipperyDur);
+      hooks.onFloatingTag(opponent.x, opponent.y + 2.35, 'SLIPPERY!', '#22d3ee');
+    }
     if (!blocked && (isHeavy || bypassBlock || knockbackY > 0)) {
-      opponent.vy = Math.max(opponent.vy, knockbackY > 0 ? knockbackY : isHeavy ? 3.6 : 4.2);
-      opponent.groundBounceReady = isHeavy || bypassBlock;
-      opponent.wallBounceReady = isHeavy || bypassBlock;
+      opponent.vy = Math.max(opponent.vy, knockbackY > 0 ? knockbackY : isHeavy ? 3.8 : 4.2);
+      opponent.groundBounceReady = groundBounce || isHeavy || bypassBlock;
+      opponent.wallBounceReady = wallBounce || isHeavy || bypassBlock;
     }
     opponent.hitWhiteFrames = 2;
 
@@ -1912,21 +2333,21 @@ export class Fighter3D {
       if (isHeavy) {
         hooks.audio.playHeavyHit();
         hooks.audio.playBigHitMeme();
-        hooks.triggerHitStop(0.045);
-        hooks.triggerShake(0.22, 0.16);
+        hooks.triggerHitStop(0.06);
+        hooks.triggerShake(0.24, 0.16);
         hooks.onImpactFlash(this.cfg.cssColor, false);
       } else {
         hooks.audio.playLightHit();
+        hooks.triggerHitStop(0.04);
         hooks.triggerShake(0.09, 0.08);
       }
       const dirX = Math.sign(knockbackX) || this.facing;
       const impactX = (this.x + opponent.x) * 0.5;
       hooks.particles.spawnHitEffect(impactX, opponent.y + 1.15, 0.4, this.cfg.color, dirX, isHeavy, false);
-      // Custom physics: tumbling 3D impact debris bouncing off hostel floor & walls!
       hooks.physics.spawnImpactDebris(impactX, opponent.y + 1.15, dirX, this.cfg.color, isHeavy ? 6 : 3, isHeavy ? 6.8 : 4.2);
       this.displayCombo++;
       this.comboWindow = 1.5;
-      const moveLabel = bypassBlock ? 'GRAB SLAM!' : isHeavy ? `${this.cfg.heavyName.toUpperCase()}!` : `${this.cfg.lightName.toUpperCase()}!`;
+      const moveLabel = bypassBlock ? 'GRAB SLAM!' : this.state === 'special' ? `${this.meta.special.name.toUpperCase()}!` : isHeavy ? `${this.meta.heavy.name.toUpperCase()}!` : `${this.meta.light.name.toUpperCase()}!`;
       hooks.onFloatingTag(opponent.x, opponent.y + 1.9, `-${finalDmg}`, isHeavy ? '#fb923c' : '#fde047');
       if (this.displayCombo >= 2) {
         hooks.onCombo(this.playerNum, this.displayCombo, moveLabel);
@@ -1964,24 +2385,22 @@ export class Fighter3D {
     this.superHitsDone = 0;
     this.vx = 0;
     this.invincible = true;
-    this.stateDuration = this.id === 'rakshit' ? 1.35 : 0.95;
+    this.stateDuration = this.meta.superMove.duration;
     opponent.freezeForSuper(this.stateDuration);
     hooks.onSuperStart(this, this.stateDuration);
     hooks.triggerSuperCue(this);
     hooks.audio.playSuperCue(this.id);
 
     const memeCaptions: Record<FighterId, string> = {
-      souvik: 'SOUVIK NE BOLA: YE KALA JADU HAI BHAI!',
-      atul: 'ATUL KA BHALA: AASMAN SE GIRE, BHALA MEIN ATKE!',
-      arjun: 'ARJUN NE BOLA: ABHI MAZA AAYEGA NA BHIDU!',
-      saptak: 'SAPTAK KA SIXER: CHAKKA MARA RE!',
-      anshu: 'ANSHU KA ROCKET: GOAL HO GAYA RE BABA!',
-      rakshit: 'RAKSHIT: RUKO ZARA, SABAR KARO!',
+      souvik: 'SOUVIK NE BOLA: YE KALA JADU LOCK HAI BHAI!',
+      atul: 'ATUL KA GAON KA BHALA STORM — HAT JAO SAAMNE SE!',
+      arjun: 'ARJUN: GALI BOXER BARRAGE — ABHI MAZA AAYEGA NA BHIDU!',
+      saptak: 'SAPTAK KA HELICOPTER SIX FINISHER — STADIUM KE BAHAR!',
+      anshu: 'ANSHU: CAPTAIN #5 ROCKET SHOT — GOOOAL!',
+      rakshit: 'RAKSHIT: 2-HOUR FLUSH TSUNAMI — RUKO ZARA, SABAR KARO!',
     };
     hooks.onNews(memeCaptions[this.id]);
-    if (this.id === 'souvik') hooks.setArenaDim(true, 0xd8b4fe);
-    else if (this.id === 'atul') hooks.setArenaDim(true, 0xfde68a);
-    else if (this.id === 'rakshit') hooks.setArenaDim(true, 0xa7f3d0);
+    hooks.setArenaDim(true, this.meta.superMove.tintHex);
   }
 
   private updateSuperState(dt: number, opponent: Fighter3D, hooks: GameHooks): void {
@@ -1989,107 +2408,144 @@ export class Fighter3D {
     this.clearVFX();
 
     if (this.id === 'souvik') {
-      // Mystical levitation rise while casting Black Magic Curse!
-      if (this.stateTimer < 0.45) {
+      // KALA JADU LOCK: giant translucent purple skull dome scales up + 3 sequential lightning bolts juggle defender!
+      if (this.stateTimer < 0.55) {
         this.gravityScale = 0.25;
-        this.vy = Math.max(this.vy, 1.8);
+        this.vy = Math.max(this.vy, 1.5);
       } else {
         this.gravityScale = 1.15;
       }
-      const ring = new THREE.Mesh(
-        new THREE.RingGeometry(0.6, 0.85, 16),
-        new THREE.MeshBasicMaterial({ color: 0xc084fc, side: THREE.DoubleSide })
+      const domeScale = Math.min(1.6, 0.35 + (this.stateTimer / 0.45) * 1.25);
+      const dome = new THREE.Mesh(
+        new THREE.SphereGeometry(1.1, 14, 12),
+        new THREE.MeshBasicMaterial({ color: 0x8b5cf6, transparent: true, opacity: 0.28, wireframe: true })
       );
-      ring.rotation.x = -Math.PI / 2;
-      ring.position.set(opponent.x, 0.05, 0.4);
-      this.vfxGroup.add(ring);
+      dome.scale.setScalar(domeScale);
+      dome.position.set(opponent.x, 1.15, 0.4);
+      this.vfxGroup.add(dome);
 
-      if (this.stateTimer >= 0.42) {
-        const pillar = new THREE.Mesh(
-          new THREE.CylinderGeometry(0.32, 0.32, 6, 8),
-          new THREE.MeshBasicMaterial({ color: 0xa855f7, transparent: true, opacity: 0.75 })
-        );
-        pillar.position.set(opponent.x, 3, 0.4);
-        this.vfxGroup.add(pillar);
-        if (this.superPhase === 0) {
-          this.superPhase = 1;
-          this.applySuperDmg(opponent, hooks, this.cfg.superDmg, 6.2 * this.facing, 6.8);
+      const boltTimes = [0.42, 0.80, 1.18];
+      for (let i = 0; i < boltTimes.length; i++) {
+        if (this.stateTimer >= boltTimes[i] && this.stateTimer <= boltTimes[i] + 0.28) {
+          const bolt = new THREE.Mesh(
+            new THREE.CylinderGeometry(0.28, 0.42, 6.5, 8),
+            new THREE.MeshBasicMaterial({ color: i === 2 ? 0xe9d5ff : 0xa855f7, transparent: true, opacity: 0.86 })
+          );
+          bolt.position.set(opponent.x + (i - 1) * 0.2, 3.2, 0.4);
+          this.vfxGroup.add(bolt);
         }
+      }
+      if (this.superHitsDone < boltTimes.length && this.stateTimer >= boltTimes[this.superHitsDone]) {
+        const isLast = this.superHitsDone === 2;
+        this.superHitsDone++;
+        this.applySuperDmg(opponent, hooks, isLast ? 18 : 13, (isLast ? 7.4 : 1.2) * this.facing, isLast ? 7.6 : 4.8);
       }
     } else if (this.id === 'atul') {
-      if (this.stateTimer >= 0.2 && this.stateTimer <= 0.65) {
-        this.vx = this.facing * 14.5;
-        this.gravityScale = 0.4;
-        if (this.superPhase === 0 && Math.abs(opponent.x - this.x) < 1.95) {
+      // GAON KA BHALA STORM: glowing orange energy cone + horizontal rocket dash + trailing shockwave rings!
+      const cone = new THREE.Mesh(
+        new THREE.ConeGeometry(0.95, 2.5, 14, 1, true),
+        new THREE.MeshBasicMaterial({ color: 0xf97316, transparent: true, opacity: 0.46, side: THREE.DoubleSide, blending: THREE.AdditiveBlending, depthWrite: false })
+      );
+      cone.rotation.z = this.facing === 1 ? -Math.PI / 2 : Math.PI / 2;
+      cone.position.set(this.x + this.facing * 0.55, this.y + 1.15, 0.45);
+      this.vfxGroup.add(cone);
+
+      if (this.stateTimer >= 0.22 && this.stateTimer <= 1.05) {
+        this.vx = this.facing * 16.5;
+        this.gravityScale = 0.35;
+        if (Math.random() < 0.65) {
+          hooks.particles.spawnShockwave(this.x - this.facing * 0.4, 1.15, 0.4, 0xfb923c, 0.3, 1.5, 0.22);
+        }
+        if (this.superPhase === 0 && Math.abs(opponent.x - this.x) < 2.15) {
           this.superPhase = 1;
-          this.applySuperDmg(opponent, hooks, this.cfg.superDmg, 9.8 * this.facing, 5.2);
+          this.applySuperDmg(opponent, hooks, this.meta.superMove.dmg, 12.2 * this.facing, 5.4);
         }
       } else {
-        this.vx *= 0.82;
+        this.vx *= 0.80;
       }
     } else if (this.id === 'arjun') {
-      const hitTimes = [0.16, 0.3, 0.44, 0.58, 0.76];
+      // GALI BOXER BARRAGE: fast dash in front of rival -> rapid 7-hit jittering flurry -> golden upward launch!
+      if (this.superPhase === 0 && this.stateTimer >= 0.14) {
+        this.superPhase = 1;
+        this.x = Math.max(STAGE_MIN_X + 0.5, Math.min(STAGE_MAX_X - 0.5, opponent.x - this.facing * 1.15));
+      }
+      const hitTimes = [0.22, 0.36, 0.50, 0.64, 0.78, 0.92, 1.18];
       if (this.superHitsDone < hitTimes.length && this.stateTimer >= hitTimes[this.superHitsDone]) {
-        this.vx = this.facing * (this.superHitsDone === 4 ? 3.8 : 2.8);
-        const isFinal = this.superHitsDone === 4;
+        const isFinal = this.superHitsDone === 6;
         this.superHitsDone++;
-        if (isFinal && this.isGrounded) this.vy = 6.8;
-        if (Math.abs(opponent.x - this.x) < 2.2) {
-          this.applySuperDmg(opponent, hooks, isFinal ? 16 : 7, (isFinal ? 8.2 : 1.6) * this.facing, isFinal ? 7.6 : 1.6);
+        this.vx = this.facing * (isFinal ? 4.2 : 1.5);
+        if (isFinal && this.isGrounded) this.vy = 7.4;
+        if (Math.abs(opponent.x - this.x) < 2.4) {
+          this.applySuperDmg(opponent, hooks, isFinal ? 17 : 5, (isFinal ? 8.4 : 0.9) * this.facing, isFinal ? 8.8 : 1.4);
+          if (isFinal) {
+            hooks.particles.spawnShockwave(opponent.x, opponent.y + 1.2, 0.45, 0xfacc15, 0.4, 2.8, 0.34);
+          }
         }
       }
     } else if (this.id === 'saptak') {
-      if (this.superPhase === 0 && this.stateTimer >= 0.28) {
+      // HELICOPTER SIX FINISHER: flaming red ball tossed upward -> spinning dash slam -> fiery six + "SIX!" flash!
+      if (this.stateTimer < 0.45) {
+        const tossBall = this.makeCricketBallMesh(0.24, true);
+        tossBall.position.set(this.x + this.facing * 0.4, 1.3 + (this.stateTimer / 0.45) * 1.8, 0.45);
+        this.vfxGroup.add(tossBall);
+      } else if (this.superPhase === 0) {
         this.superPhase = 1;
-        this.vx = -this.facing * 2.2; // Swing recoil
-        hooks.spawnProjectile(this.makeProj('helicopter_six', this.x + this.facing * 0.7, 1.1, this.facing * 14.5, 0.8, 0, false, 0.24, this.cfg.superDmg, 8.2, false, true, 0xfacc15));
+        this.vx = -this.facing * 2.2;
+        hooks.audio.playBatCrack();
+        hooks.onFloatingTag(this.x, this.y + 2.5, 'SIX!', '#facc15');
+        hooks.spawnProjectile(this.makeProj('helicopter_six', this.x + this.facing * 0.7, 1.15, this.facing * 16.5, 0.6, 0, false, 0.30, this.meta.superMove.dmg, 10.2, false, true, 0xf97316, true, 0, true));
       }
     } else if (this.id === 'anshu') {
-      if (this.superPhase === 0 && this.stateTimer >= 0.32) {
+      // CAPTAIN #5 ROCKET SHOT: slow-mo mid-air flip rotation -> oversized blazing blue-aura 3D football blast!
+      if (this.stateTimer < 0.55) {
+        this.gravityScale = 0.35;
+        this.vy = Math.max(this.vy, 2.2);
+      }
+      if (this.superPhase === 0 && this.stateTimer >= 0.50) {
         this.superPhase = 1;
-        this.vx = -this.facing * 3.4; // Cannon kick recoil!
-        if (this.isGrounded) this.vy = 3.2;
-        hooks.spawnProjectile(this.makeProj('top_bins_rocket', this.x + this.facing * 0.7, 0.9, this.facing * 15.5, 0, 0, false, 0.28, this.cfg.superDmg, 8.8, false, true, 0xfb923c));
+        this.vx = -this.facing * 3.6;
+        hooks.spawnProjectile(this.makeProj('top_bins_rocket', this.x + this.facing * 0.75, 1.0, this.facing * 16.5, 0, 0, false, 0.38, this.meta.superMove.dmg, 9.8, false, true, 0x38bdf8, true, 0, true));
       }
     } else if (this.id === 'rakshit') {
-      if (this.stateTimer < 0.78) {
-        const stink = new THREE.Mesh(
-          new THREE.TorusGeometry(0.65, 0.08, 6, 16),
-          new THREE.MeshBasicMaterial({ color: 0x4ade80 })
-        );
-        stink.rotation.x = Math.PI / 2;
-        stink.position.set(opponent.x, 0.8 + Math.sin(this.animTime * 12) * 0.2, 0.4);
-        this.vfxGroup.add(stink);
-      }
-      if (this.superPhase === 0 && this.stateTimer >= 0.25) {
-        this.superPhase = 1;
-        hooks.audio.playJetSpray(0.55, true);
-        if (Math.abs(opponent.x - this.x) < 6.0) this.applySuperDmg(opponent, hooks, 22, 6.4 * this.facing, 2.8);
-      }
-      if (this.superPhase === 1) {
-        // Continuous turbo jet-spray recoil pushback on Rakshit!
-        this.vx = -this.facing * 1.9;
+      // 2-HOUR FLUSH TSUNAMI: thick cyan beam traps opponent -> spinning cyan ring vortex ticking HP -> launch across room!
+      if (this.stateTimer >= 0.25 && this.stateTimer < 1.35) {
         const beam = new THREE.Mesh(
-          new THREE.BoxGeometry(5.5, 0.45, 0.45),
+          new THREE.BoxGeometry(Math.max(2.0, Math.abs(opponent.x - this.x) + 0.6), 0.62, 0.52),
+          new THREE.MeshBasicMaterial({ color: 0x22d3ee, transparent: true, opacity: 0.78 })
+        );
+        beam.position.set((this.x + opponent.x) * 0.5, 1.08, 0.42);
+        this.vfxGroup.add(beam);
+
+        const vortex = new THREE.Mesh(
+          new THREE.TorusGeometry(0.95, 0.14, 8, 22),
           new THREE.MeshBasicMaterial({ color: 0x67e8f9 })
         );
-        beam.position.set(this.x + this.facing * 3.0, 1.05, 0.4);
-        this.vfxGroup.add(beam);
+        vortex.position.set(opponent.x, 1.15, 0.25);
+        vortex.rotation.z = this.animTime * 14;
+        this.vfxGroup.add(vortex);
+
+        const tickTimes = [0.35, 0.68, 1.02];
+        if (this.superHitsDone < tickTimes.length && this.stateTimer >= tickTimes[this.superHitsDone]) {
+          this.superHitsDone++;
+          this.vx = -this.facing * 1.4;
+          hooks.audio.playJetSpray(0.28, true);
+          this.applySuperDmg(opponent, hooks, 8, 0.5 * this.facing, 0.8);
+        }
       }
-      if (this.superPhase === 1 && this.stateTimer >= 0.78) {
-        this.superPhase = 2;
+      if (this.superPhase === 0 && this.stateTimer >= 1.35) {
+        this.superPhase = 1;
         hooks.audio.playFlushWave();
-        hooks.particles.spawnFloorMark(opponent.x, 0.4, 0x38bdf8, 1.9);
-        if (Math.abs(opponent.x - this.x) < 7.5) this.applySuperDmg(opponent, hooks, 23, 9.6 * this.facing, 6.2);
+        hooks.particles.spawnFloorMark(opponent.x, 0.4, 0x38bdf8, 2.2);
+        this.applySuperDmg(opponent, hooks, 22, 11.4 * this.facing, 6.2);
       }
-      if (this.superPhase === 2) {
-        const prog = (this.stateTimer - 0.78) / 0.57;
+      if (this.superPhase === 1) {
+        const prog = (this.stateTimer - 1.35) / 0.55;
         const wave = new THREE.Mesh(
-          new THREE.CylinderGeometry(0.95, 0.95, 2.2, 12),
-          new THREE.MeshBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.8 })
+          new THREE.CylinderGeometry(1.05, 1.05, 2.4, 14),
+          new THREE.MeshBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.82 })
         );
         wave.rotation.x = Math.PI / 2;
-        wave.position.set(this.x + this.facing * prog * 7.0, 0.7, 0.4);
+        wave.position.set(this.x + this.facing * Math.max(0.5, prog * 7.5), 0.72, 0.4);
         this.vfxGroup.add(wave);
       }
     }
