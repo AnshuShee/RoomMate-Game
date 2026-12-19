@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import gsap from 'gsap';
 import { ROSTER } from './Roster';
 import { getFighterPortrait } from './PortraitGen';
@@ -115,12 +116,19 @@ export class Game {
     this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
     this.renderer.setSize(window.innerWidth, window.innerHeight);
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.25;
+    this.renderer.toneMappingExposure = 1.34;
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color(0x0b0e19);
+
+    // 360° room bounce IBL so fighter skin, cheeks, arms & under-chins are warmly lit (never dark!)
+    const pmrem = new THREE.PMREMGenerator(this.renderer);
+    const roomEnv = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+    this.scene.environment = roomEnv;
+    this.scene.environmentIntensity = 0.72;
+    pmrem.dispose();
 
     this.camera = new THREE.PerspectiveCamera(48, window.innerWidth / window.innerHeight, 0.1, 60);
     this.camera.position.set(0, 2.3, 8.2);

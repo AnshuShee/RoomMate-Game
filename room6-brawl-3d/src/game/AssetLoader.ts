@@ -20,7 +20,7 @@ const glbCache = new Map<FighterId, THREE.Group | null>();
 const gltfLoader = new GLTFLoader();
 
 // Fighters that have a real 3D GLB model inside public/models/<id>.glb
-const GLB_FIGHTERS = new Set<FighterId>(['souvik', 'atul', 'arjun']);
+const GLB_FIGHTERS = new Set<FighterId>(['souvik', 'atul', 'arjun', 'anshu', 'saptak']);
 
 export function loadFighterModel(id: FighterId): Promise<THREE.Group | null> {
   if (!GLB_FIGHTERS.has(id)) return Promise.resolve(null);

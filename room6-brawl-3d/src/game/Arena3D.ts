@@ -17,6 +17,7 @@ export class Arena3D {
   private hemiLight!: THREE.HemisphereLight;
   private mainLight!: THREE.DirectionalLight;
   private tubeFill!: THREE.PointLight;
+  private frontBounce!: THREE.DirectionalLight;
   private duskRim!: THREE.DirectionalLight;
   private motes: DustMote[] = [];
   private lowGraphics = false;
@@ -36,13 +37,13 @@ export class Arena3D {
   }
 
   private setupLighting(scene: THREE.Scene): void {
-    // Warm ceiling bounce + cool dusk window contrast
-    this.hemiLight = new THREE.HemisphereLight(0xfff4d6, 0x9c8973, 1.3);
+    // Warm ceiling bounce + bright beige tile floor bounce (eliminates dark under-chin & arm shadows)
+    this.hemiLight = new THREE.HemisphereLight(0xfff8eb, 0xcab59c, 1.65);
     scene.add(this.hemiLight);
 
-    // Main warm fluorescent tube directional shadow caster
-    this.mainLight = new THREE.DirectionalLight(0xfff6dc, 1.75);
-    this.mainLight.position.set(1.2, 6.6, 4.0);
+    // Main warm fluorescent tube directional light angled slightly forward to flatter faces & skin
+    this.mainLight = new THREE.DirectionalLight(0xfff6e0, 1.85);
+    this.mainLight.position.set(1.6, 5.4, 5.6);
     this.mainLight.castShadow = true;
     this.mainLight.shadow.mapSize.set(1024, 1024);
     this.mainLight.shadow.camera.near = 1;
@@ -54,17 +55,22 @@ export class Arena3D {
     this.mainLight.shadow.bias = -0.0005;
     scene.add(this.mainLight);
 
-    // Warm overhead tube fill
-    this.tubeFill = new THREE.PointLight(0xfff2cc, 2.2, 20);
-    this.tubeFill.position.set(0, 5.2, -0.8);
+    // Warm overhead tube fill centered above the fighting ring
+    this.tubeFill = new THREE.PointLight(0xfff3d4, 3.2, 24);
+    this.tubeFill.position.set(0, 4.9, 2.0);
     scene.add(this.tubeFill);
 
-    // Warm sunset/evening glow from windows + clean rim light for crisp fighter silhouettes
-    this.duskRim = new THREE.DirectionalLight(0xfb923c, 0.95);
+    // Soft front room-wall bounce fill so 3D characters' faces & skin match the bright hostel room
+    this.frontBounce = new THREE.DirectionalLight(0xfff4e0, 1.05);
+    this.frontBounce.position.set(-0.8, 2.0, 7.2);
+    scene.add(this.frontBounce);
+
+    // Warm sunset/evening glow from windows + clean cool rim light for crisp silhouettes
+    this.duskRim = new THREE.DirectionalLight(0xfdba74, 0.85);
     this.duskRim.position.set(-5.8, 3.6, -3.2);
     scene.add(this.duskRim);
 
-    const coolEdgeRim = new THREE.DirectionalLight(0x60a5fa, 0.65);
+    const coolEdgeRim = new THREE.DirectionalLight(0x93c5fd, 0.7);
     coolEdgeRim.position.set(5.5, 4.0, -3.5);
     scene.add(coolEdgeRim);
   }
@@ -609,11 +615,12 @@ export class Arena3D {
     this.occupiedLight.intensity = active ? 2.2 : 0;
   }
 
-  setSuperDim(dimmed: boolean, tintHex = 0xfff4d6): void {
+  setSuperDim(dimmed: boolean, tintHex = 0xfff8eb): void {
     this.superDimActive = dimmed;
-    this.hemiLight.intensity = dimmed ? 0.72 : 1.3;
-    this.hemiLight.color.setHex(dimmed ? tintHex : 0xfff4d6);
-    this.mainLight.intensity = dimmed ? 0.95 : 1.75;
+    this.hemiLight.intensity = dimmed ? 0.92 : 1.65;
+    this.hemiLight.color.setHex(dimmed ? tintHex : 0xfff8eb);
+    this.mainLight.intensity = dimmed ? 1.15 : 1.85;
+    this.frontBounce.intensity = dimmed ? 0.62 : 1.05;
   }
 
   update(dt: number): void {
@@ -623,9 +630,9 @@ export class Arena3D {
 
     // Subtle tube-light flicker during Supers
     if (this.superDimActive && !this.lowGraphics) {
-      this.tubeFill.intensity = 1.9 + Math.sin(this.time * 45) * 0.45;
+      this.tubeFill.intensity = 2.6 + Math.sin(this.time * 45) * 0.45;
     } else {
-      this.tubeFill.intensity = 2.2;
+      this.tubeFill.intensity = 3.2;
     }
 
     if (!this.lowGraphics) {

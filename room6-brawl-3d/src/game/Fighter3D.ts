@@ -216,12 +216,14 @@ export class Fighter3D {
       model.getObjectByName('Souvik_Body') ??
       model.getObjectByName('Atul_Body') ??
       model.getObjectByName('Arjun_Body') ??
+      model.getObjectByName('Anshu_Body') ??
+      model.getObjectByName('Saptak_Body') ??
       model;
     model.updateMatrixWorld(true);
     const fullBox = new THREE.Box3().setFromObject(model);
     const bodyBox = new THREE.Box3().setFromObject(bodyNode);
     const rawHeight = Math.max(0.01, bodyBox.max.y - bodyBox.min.y || fullBox.max.y - fullBox.min.y);
-    const targetHeight = this.id === 'atul' ? 2.18 : this.id === 'arjun' ? 2.14 : 2.12;
+    const targetHeight = this.id === 'atul' ? 2.18 : this.id === 'arjun' ? 2.14 : this.id === 'saptak' ? 2.13 : this.id === 'anshu' ? 2.10 : 2.12;
     const scale = targetHeight / rawHeight;
 
     model.scale.setScalar(scale);
@@ -269,6 +271,25 @@ export class Fighter3D {
         const cloned = mats.map((m) => {
           const c = m.clone();
           if (c instanceof THREE.MeshStandardMaterial) {
+            // Smooth, clean texture filtering (prevents pixelated/shimmery skin, runes & lettering)
+            c.flatShading = false;
+            c.envMapIntensity = 1.05;
+            const maps = [c.map, c.emissiveMap, c.roughnessMap, c.metalnessMap, c.normalMap, c.bumpMap];
+            for (const tex of maps) {
+              if (tex) {
+                tex.anisotropy = 8;
+                tex.minFilter = THREE.LinearMipmapLinearFilter;
+                tex.magFilter = THREE.LinearFilter;
+                tex.needsUpdate = true;
+              }
+            }
+            // Gentle linear warm albedo lift so 3D skin tones match the room & reference photos cleanly (works even when base color is 1,1,1)
+            c.color.setRGB(c.color.r * 1.22, c.color.g * 1.18, c.color.b * 1.14);
+            // Avoid overly dark/harsh plastic specular on unmapped props
+            if (!c.roughnessMap && c.metalness < 0.4) {
+              c.roughness = Math.max(c.roughness, 0.56);
+            }
+            c.needsUpdate = true;
             this.glbMatStates.push({
               mat: c,
               origColor: c.color.clone(),
@@ -965,7 +986,8 @@ export class Fighter3D {
   ): void {
     const entry = this.glbBones.get(name);
     if (!entry) return;
-    const t = Math.min(1, dt * speed);
+    // Frame-rate-independent exponential smoothing for silky-smooth motion across 30/60/120Hz!
+    const t = 1 - Math.exp(-speed * dt);
     entry.curPitch += (pitchX - entry.curPitch) * t;
     entry.curYaw += (yawY - entry.curYaw) * t;
     entry.curRoll += (rollZ - entry.curRoll) * t;
@@ -1002,20 +1024,26 @@ export class Fighter3D {
     const speedRatio = Math.min(1.4, Math.abs(this.vx) / Math.max(1, this.cfg.speed));
     const isAtul = this.id === 'atul';
     const isArjun = this.id === 'arjun';
+    const isAnshu = this.id === 'anshu';
+    const isSaptak = this.id === 'saptak';
 
     // Default athletic fighting guard targets (model-space radians)
-    let spineP = isArjun ? 0.14 : 0.06, spineY = 0, spineR = 0;
-    let chestP = isArjun ? 0.08 : 0.04, chestY = isArjun ? -0.22 : -0.14, chestR = 0;
-    let headP = -0.08, headY = isArjun ? 0.22 : 0.14, headR = 0;
+    let spineP = isArjun ? 0.14 : isAnshu ? 0.08 : isSaptak ? 0.10 : 0.06, spineY = 0, spineR = 0;
+    let chestP = isArjun ? 0.08 : isAnshu ? 0.05 : isSaptak ? 0.06 : 0.04, chestY = isArjun ? -0.22 : isAnshu ? -0.10 : isSaptak ? -0.24 : -0.14, chestR = 0;
+    let headP = -0.08, headY = isArjun ? 0.22 : isAnshu ? 0.10 : isSaptak ? 0.24 : 0.14, headR = 0;
 
-    // Right arm (Arjun: tight chin-level boxer guard; Atul: Bhala forward; Souvik: mystic guard)
-    let uaRP = isAtul ? -0.45 : isArjun ? -0.82 : -0.58, uaRY = isArjun ? 0.22 : 0.12, uaRR = isAtul ? -0.14 : -0.12;
-    let faRP = isAtul ? -0.35 : isArjun ? -1.42 : -0.95, faRY = 0, faRR = 0;
-    let haRP = isAtul ? 0.18 : 0, haRY = 0, haRR = 0;
+    // Right arm (Arjun: tight boxer guard; Atul: Bhala; Anshu: footballer balance; Saptak: bat ready stance; Souvik: mystic)
+    let uaRP = isAtul ? -0.45 : isArjun ? -0.82 : isAnshu ? -0.34 : isSaptak ? -0.48 : -0.58;
+    let uaRY = isArjun ? 0.22 : 0.12;
+    let uaRR = isAtul ? -0.14 : isAnshu ? -0.28 : isSaptak ? -0.16 : -0.12;
+    let faRP = isAtul ? -0.35 : isArjun ? -1.42 : isAnshu ? -0.68 : isSaptak ? -0.62 : -0.95, faRY = 0, faRR = 0;
+    let haRP = isAtul ? 0.18 : isSaptak ? -0.24 : 0, haRY = 0, haRR = 0;
 
-    // Left arm (high boxer guard)
-    let uaLP = isArjun ? -0.92 : -0.68, uaLY = isArjun ? -0.24 : -0.15, uaLR = 0.14;
-    let faLP = isArjun ? -1.48 : -1.05, faLY = 0, faLR = 0;
+    // Left arm (high boxer guard / footballer balance / cricket lead hand)
+    let uaLP = isArjun ? -0.92 : isAnshu ? -0.38 : isSaptak ? -0.62 : -0.68;
+    let uaLY = isArjun ? -0.24 : -0.15;
+    let uaLR = isAnshu ? 0.28 : 0.14;
+    let faLP = isArjun ? -1.48 : isAnshu ? -0.74 : isSaptak ? -0.88 : -1.05, faLY = 0, faLR = 0;
 
     // Athletic staggered stance legs (subtle knee flex — never frozen straight!)
     let thRP = -0.18, thRR = -0.04, shRP = 0.24, ftRP = -0.06;
@@ -1059,7 +1087,56 @@ export class Fighter3D {
       blendSpeed = 26;
     } else if (this.state === 'light') {
       blendSpeed = 24;
-      if (prog < 0.26) {
+      if (isSaptak) {
+        // Saptak's Bat Swing: high back-lift coil -> explosive front-foot cover drive across body!
+        if (prog < 0.28) {
+          const e = this.easePhase(prog / 0.28);
+          hipDropY = -0.08 * e;
+          chestY = -0.58 * e;
+          spineP = 0.14 * e;
+          uaRP = -0.18; uaRR = -0.52 * e; faRP = -0.95; haRP = 0.48 * e; // High bat back-lift!
+          uaLP = -0.45; faLP = -1.12;
+          thRP = 0.24; shRP = 0.30; thLP = -0.28; shLP = 0.36;
+        } else if (prog < 0.70) {
+          const e = this.easePhase((prog - 0.28) / 0.42);
+          chestY = 0.62 * e;
+          spineP = 0.24 * e;
+          offsetX = this.facing * 0.24 * e;
+          uaRP = -1.42 * e; uaRR = 0.38 * e; faRP = -0.18; haRP = -0.82 * e; // Sweeps bat straight forward!
+          uaLP = -0.88; faLP = -0.95;
+          thLP = -0.46 * e; shLP = 0.40;
+          thRP = 0.36 * e; shRP = 0.16;
+        } else {
+          const rec = 1 - this.easePhase((prog - 0.70) / 0.30);
+          chestY = 0.36 * rec;
+          uaRP = -0.48 - 0.78 * rec; haRP = -0.24 - 0.46 * rec;
+        }
+      } else if (isAnshu) {
+        // Anshu's Toe-Poke Shot: plant left foot, coil right leg back, snap fast low-forward kick!
+        if (prog < 0.26) {
+          const e = this.easePhase(prog / 0.26);
+          hipDropY = -0.05 * e;
+          chestY = -0.28 * e;
+          spineP = -0.08 * e;
+          thLP = -0.18 * e; shLP = 0.28 * e; // Planted support leg
+          thRP = 0.56 * e; shRP = 0.72 * e; ftRP = 0.28 * e; // Coil kicking leg back
+          uaRP = -0.18; uaRR = -0.38 * e; faRP = -0.55;
+          uaLP = -0.52 * e; uaLR = 0.34 * e; faLP = -0.65;
+        } else if (prog < 0.68) {
+          const e = this.easePhase((prog - 0.26) / 0.42);
+          chestY = 0.34 * e;
+          spineP = -0.16 * e;
+          offsetX = this.facing * 0.20 * e;
+          thLP = -0.14; shLP = 0.22; ftLP = -0.08; // Support leg stays planted
+          thRP = -1.28 * e; shRP = 0.08; ftRP = -0.35 * e; // Snappy straight toe-poke kick!
+          uaRP = 0.36 * e; uaRR = -0.45 * e; faRP = -0.42;
+          uaLP = -0.88 * e; uaLR = 0.38 * e; faLP = -0.58;
+        } else {
+          const rec = 1 - this.easePhase((prog - 0.68) / 0.32);
+          thRP = -0.18 - 0.72 * rec; shRP = 0.24 - 0.12 * rec;
+          chestY = 0.18 * rec;
+        }
+      } else if (prog < 0.26) {
         // Crisp wind-up coil
         const e = this.easePhase(prog / 0.26);
         chestY = -0.42 * e;
@@ -1094,7 +1171,57 @@ export class Fighter3D {
       }
     } else if (this.state === 'heavy' || this.state === 'grab') {
       blendSpeed = 20;
-      if (prog < 0.30) {
+      if (isSaptak && this.state === 'heavy') {
+        // Saptak's Fast Bouncer: bowler leap-coil -> high overarm fast-bowl whip!
+        if (prog < 0.32) {
+          const e = this.easePhase(prog / 0.32);
+          chestY = -0.62 * e;
+          spineP = -0.16 * e;
+          uaRP = 0.42 * e; uaRR = -0.42 * e; faRP = -0.45; haRP = 0.30; // Bowling coil
+          uaLP = -1.85 * e; faLP = -0.18; // High front-arm lever pointing toward batter!
+          thLP = -0.58 * e; shLP = 0.76 * e;
+          thRP = 0.22; shRP = 0.24;
+        } else if (prog < 0.74) {
+          const e = this.easePhase((prog - 0.32) / 0.42);
+          chestY = 0.68 * e;
+          spineP = 0.30 * e;
+          offsetX = this.facing * 0.26 * e;
+          uaLP = -0.92; faLP = -0.82;
+          uaRP = -1.78 * e; uaRR = 0.22 * e; faRP = -0.12; haRP = -0.92 * e; // Snap-whip bouncer release!
+          thLP = -0.52 * e; shLP = 0.46;
+          thRP = 0.42 * e; shRP = 0.14;
+        } else {
+          const rec = 1 - this.easePhase((prog - 0.74) / 0.26);
+          chestY = 0.34 * rec;
+          uaRP = -0.48 - 0.92 * rec;
+        }
+      } else if (isAnshu && this.state === 'heavy') {
+        // Anshu's airborne Bicycle Kick: acrobatic back-flip rotation + scissor legs!
+        if (prog < 0.20) {
+          const e = this.easePhase(prog / 0.20);
+          hipDropY = -0.18 * e;
+          spineP = 0.22 * e;
+          thRP = -0.62 * e; shRP = 0.88 * e;
+          thLP = -0.52 * e; shLP = 0.84 * e;
+          uaRP = 0.25 * e; uaRR = -0.45 * e;
+          uaLP = 0.25 * e; uaLR = 0.45 * e;
+        } else if (prog < 0.78) {
+          const flipT = (prog - 0.20) / 0.58;
+          rotZ = this.facing * flipT * Math.PI * 1.85;
+          offsetY = 0.16 * Math.sin(flipT * Math.PI);
+          spineP = -0.26;
+          chestP = -0.14;
+          // Overhead scissor-kick extension!
+          thRP = -1.48; shRP = 0.12; ftRP = -0.38;
+          thLP = -0.32; shLP = 1.05;
+          uaRP = -0.35; uaRR = -0.78; faRP = -0.42;
+          uaLP = -0.35; uaLR = 0.78; faLP = -0.42;
+        } else {
+          const rec = 1 - this.easePhase((prog - 0.78) / 0.22);
+          rotZ = this.facing * 0.28 * rec;
+          thRP = -0.22 - 0.65 * rec; shRP = 0.35;
+        }
+      } else if (prog < 0.30) {
         const e = this.easePhase(prog / 0.30);
         hipDropY = -0.08 * e;
         chestY = -0.58 * e;
@@ -1135,7 +1262,56 @@ export class Fighter3D {
       }
     } else if (this.state === 'super') {
       blendSpeed = 18;
-      if (isAtul) {
+      if (isSaptak) {
+        // Saptak's Helicopter Six: deep crouched load -> full 360° whip torque & soaring overhead bat follow-through!
+        if (prog < 0.26) {
+          const e = this.easePhase(prog / 0.26);
+          hipDropY = -0.22 * e;
+          chestY = -0.78 * e;
+          spineP = 0.24 * e;
+          uaRP = 0.28 * e; uaRR = -0.62 * e; faRP = -0.75; haRP = 0.62 * e;
+          uaLP = -0.55; faLP = -1.18;
+          thRP = 0.32; shRP = 0.56; thLP = -0.52; shLP = 0.72;
+        } else if (prog < 0.74) {
+          const whipT = (prog - 0.26) / 0.48;
+          rotY = baseYaw + this.facing * whipT * Math.PI * 2; // Iconic full helicopter spin!
+          spineP = -0.14;
+          chestY = 0.55;
+          uaRP = -1.65; uaRR = -0.35; faRP = -0.25; haRP = -1.15 * Math.cos(whipT * Math.PI * 2);
+          uaLP = -1.15; faLP = -0.78;
+          thLP = -0.48; shLP = 0.42; thRP = 0.38; shRP = 0.22;
+          offsetX = this.facing * 0.28 * Math.sin(whipT * Math.PI);
+        } else {
+          const rec = 1 - this.easePhase((prog - 0.74) / 0.26);
+          chestY = 0.24 * rec;
+          uaRP = -0.48 - 1.35 * rec; haRP = -0.24 - 0.65 * rec;
+          spineP = -0.12 * rec;
+        }
+      } else if (isAnshu) {
+        // Anshu's Top-Bins Rocket: step-back hop & deep coiled backswing -> explosive cannon kick follow-through!
+        if (prog < 0.30) {
+          const e = this.easePhase(prog / 0.30);
+          offsetX = -this.facing * 0.18 * e;
+          offsetY = 0.08 * Math.sin(e * Math.PI);
+          spineP = -0.18 * e; chestY = -0.52 * e;
+          thLP = -0.26 * e; shLP = 0.32 * e;
+          thRP = 0.88 * e; shRP = 0.96 * e; ftRP = 0.34 * e; // Deep power backswing!
+          uaRP = -0.12; uaRR = -0.68 * e; faRP = -0.35;
+          uaLP = -0.62 * e; uaLR = 0.62 * e; faLP = -0.38;
+        } else if (prog < 0.70) {
+          const e = this.easePhase((prog - 0.30) / 0.40);
+          offsetX = this.facing * 0.28 * e;
+          spineP = -0.26 * e; chestY = 0.58 * e;
+          thLP = -0.16; shLP = 0.22; ftLP = -0.06;
+          thRP = -1.62 * e; shRP = 0.05; ftRP = -0.45 * e; // Full cannon follow-through!
+          uaRP = 0.48 * e; uaRR = -0.65 * e; faRP = -0.32;
+          uaLP = -0.92 * e; uaLR = 0.55 * e; faLP = -0.45;
+        } else {
+          const rec = 1 - this.easePhase((prog - 0.70) / 0.30);
+          spineP = -0.16 * rec; chestY = 0.30 * rec;
+          thRP = -0.18 - 1.10 * rec; shRP = 0.24 - 0.14 * rec;
+        }
+      } else if (isAtul) {
         // Atul's Bhala Impale: deep crouch coil -> blistering forward full-body lunge!
         if (prog < 0.22) {
           const e = this.easePhase(prog / 0.22);
@@ -1223,9 +1399,11 @@ export class Fighter3D {
       thLP = -s * 0.52 * speedRatio;
       shLP = Math.max(0.08, c * 0.58 + 0.22) * speedRatio;
       ftLP = -thLP * 0.35;
-      // Opposite arm swing (Atul steadies his Bhala cleanly forward!)
+      // Opposite arm swing (Atul steadies his Bhala; Saptak steadies his cricket bat!)
       if (isAtul) {
         uaRP = -0.52 + s * 0.14; faRP = -0.45; haRP = 0.22;
+      } else if (isSaptak) {
+        uaRP = -0.44 + s * 0.16; faRP = -0.58; haRP = -0.22;
       } else {
         uaRP = -0.48 - s * 0.42 * speedRatio; faRP = -0.82;
       }
@@ -1236,8 +1414,8 @@ export class Fighter3D {
       const breath = Math.sin(this.animTime * 3.4);
       hipDropY = breath * 0.018;
       chestP = 0.04 + breath * 0.025;
-      uaRP = (isAtul ? -0.45 : -0.58) + breath * 0.04;
-      uaLP = -0.68 - breath * 0.04;
+      uaRP += breath * 0.04;
+      uaLP -= breath * 0.04;
       rotY = baseYaw + Math.sin(this.animTime * 1.4) * 0.04;
     }
 
