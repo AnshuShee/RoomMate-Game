@@ -277,6 +277,13 @@
           </div>
         </div>
 
+        <div class="arena-bar">
+          <span class="arena-bar-label">ARENA:</span>
+          <button class="arena-chip active" data-arena="room6">🏠 ROOM 6 HOSTEL</button>
+          <button class="arena-chip" data-arena="geonosis">🏟️ GEONOSIS ARENA</button>
+          <span id="arena-load-status" class="arena-load-status hidden"></span>
+        </div>
+
         <div id="roster-grid" class="roster-grid"></div>
         <div id="leaderboard-bar" class="leaderboard-bar"></div>
       </div>
@@ -318,6 +325,13 @@
               <option value="auto">AUTO</option>
               <option value="low">LOW (60fps Budget)</option>
               <option value="high">HIGH (Shadows + High DPR)</option>
+            </select>
+          </label>
+          <label class="setting-row">
+            <span>Arena</span>
+            <select id="select-arena">
+              <option value="room6">Room 6 Hostel</option>
+              <option value="geonosis">Geonosis Arena</option>
             </select>
           </label>
           <label class="setting-row">

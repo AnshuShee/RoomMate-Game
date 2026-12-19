@@ -1,4 +1,7 @@
 import * as THREE from 'three';
+import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
+
+export type ArenaId = 'room6' | 'geonosis';
 
 interface DustMote {
   mesh: THREE.Mesh;
@@ -8,8 +11,14 @@ interface DustMote {
 }
 
 export class Arena3D {
+  private scene: THREE.Scene;
   private roomGroup = new THREE.Group();
   private photoGroup = new THREE.Group();
+  private geonosisGroup = new THREE.Group();
+  private geonosisLoaded = false;
+  private geonosisLoading: Promise<void> | null = null;
+  private hasPhotoBackdrop = false;
+  private activeArena: ArenaId = 'room6';
   private fanGroup = new THREE.Group();
   private fanShadow!: THREE.Mesh;
   private occupiedSignMat!: THREE.MeshBasicMaterial;
@@ -26,6 +35,7 @@ export class Arena3D {
   private time = 0;
 
   constructor(scene: THREE.Scene) {
+    this.scene = scene;
     this.setupLighting(scene);
     this.buildProceduralRoom();
     this.buildDustMotes(scene);
@@ -33,6 +43,8 @@ export class Arena3D {
     scene.add(this.roomGroup);
     this.photoGroup.visible = false;
     scene.add(this.photoGroup);
+    this.geonosisGroup.visible = false;
+    scene.add(this.geonosisGroup);
 
     void this.tryLoadPhotoBackdrop();
   }
@@ -595,15 +607,108 @@ export class Arena3D {
     shadowCatcher.receiveShadow = true;
 
     this.photoGroup.add(bgPlane, shadowCatcher);
-    this.roomGroup.visible = false;
-    this.photoGroup.visible = true;
+    this.hasPhotoBackdrop = true;
+    if (this.activeArena === 'room6') {
+      this.roomGroup.visible = false;
+      this.photoGroup.visible = true;
+    }
+  }
+
+  public getArena(): ArenaId {
+    return this.activeArena;
+  }
+
+  public async setArena(id: ArenaId, onStatus?: (msg: string) => void): Promise<void> {
+    this.activeArena = id;
+    if (id === 'geonosis' && !this.geonosisLoaded) {
+      onStatus?.('Loading Geonosis Arena...');
+      await this.loadGeonosisArena();
+      onStatus?.('');
+    }
+    const isGeo = id === 'geonosis' && this.geonosisLoaded;
+    this.geonosisGroup.visible = isGeo;
+    this.roomGroup.visible = !isGeo && !this.hasPhotoBackdrop;
+    this.photoGroup.visible = !isGeo && this.hasPhotoBackdrop;
+    for (const m of this.motes) m.mesh.visible = !isGeo && !this.lowGraphics;
+    this.fanShadow.visible = !isGeo && !this.lowGraphics;
+    this.occupiedLight.visible = !isGeo;
+    this.applyBaseLighting();
+  }
+
+  private loadGeonosisArena(): Promise<void> {
+    if (this.geonosisLoaded) return Promise.resolve();
+    if (this.geonosisLoading) return this.geonosisLoading;
+    const loader = new GLTFLoader();
+    this.geonosisLoading = new Promise((resolve) => {
+      loader.load(
+        './models/geonosis_arena.glb',
+        (gltf) => {
+          const root = gltf.scene;
+          // Normalize massive raw centimeter export (119,365 units) down so the open sandy pit spans ~19m wide!
+          const GEO_SCALE = 0.00058;
+          root.scale.setScalar(GEO_SCALE);
+          root.updateMatrixWorld(true);
+
+          // Seat the exact flat inner sand floor (Floor.002) at y = 0.0 and center open pit behind fighters!
+          let floorNode: THREE.Object3D | null = null;
+          root.traverse((obj) => {
+            if (!floorNode && obj.name.startsWith('Floor.002')) floorNode = obj;
+            if (obj instanceof THREE.Mesh) {
+              obj.castShadow = false;
+              obj.receiveShadow = obj.name.startsWith('Floor');
+              const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+              for (const m of mats) {
+                if (m instanceof THREE.MeshStandardMaterial) {
+                  m.side = THREE.DoubleSide;
+                  if (m.map) m.map.anisotropy = 4;
+                }
+              }
+            }
+          });
+          // Fallback exact measured floor Y in Three.js Y-up (Blender z=751.841 -> y=751.841)
+          const floorY = floorNode
+            ? new THREE.Box3().setFromObject(floorNode).min.y
+            : 751.841 * GEO_SCALE;
+          // Measured offset puts front 3 execution posts behind camera (z > +10) & towering arches right behind fighters!
+          root.position.set(1.2, -floorY - 0.02, 2.2);
+          this.geonosisGroup.add(root);
+
+          // Crisp subtle chalk/sand fighting ring on the Geonosis floor for clean arcade spacing
+          const ringMat = new THREE.MeshBasicMaterial({
+            color: 0xfde68a,
+            transparent: true,
+            opacity: 0.34,
+            side: THREE.DoubleSide,
+            depthWrite: false,
+          });
+          const outerRing = new THREE.Mesh(new THREE.RingGeometry(2.9, 3.04, 48), ringMat);
+          outerRing.rotation.x = -Math.PI / 2;
+          outerRing.position.set(0, 0.025, 0.4);
+          const centerLine = new THREE.Mesh(new THREE.PlaneGeometry(0.06, 5.8), ringMat);
+          centerLine.rotation.x = -Math.PI / 2;
+          centerLine.position.set(0, 0.025, 0.4);
+          this.geonosisGroup.add(outerRing, centerLine);
+
+          this.geonosisLoaded = true;
+          resolve();
+        },
+        undefined,
+        () => {
+          this.geonosisLoaded = false;
+          this.activeArena = 'room6';
+          resolve();
+        }
+      );
+    });
+    return this.geonosisLoading;
   }
 
   setLowGraphics(low: boolean): void {
     this.lowGraphics = low;
     this.mainLight.castShadow = !low;
-    this.fanShadow.visible = !low;
-    for (const m of this.motes) m.mesh.visible = !low;
+    const isGeo = this.activeArena === 'geonosis' && this.geonosisLoaded;
+    this.fanShadow.visible = !low && !isGeo;
+    for (const m of this.motes) m.mesh.visible = !low && !isGeo;
   }
 
   setShadowsEnabled(enabled: boolean): void {
@@ -627,6 +732,40 @@ export class Arena3D {
 
   private applyBaseLighting(): void {
     const isNight = this.lightingPreset === 'night';
+    const isGeo = this.activeArena === 'geonosis' && this.geonosisLoaded;
+    if (isGeo) {
+      if (isNight) {
+        this.scene.background = new THREE.Color(0x2d1a24);
+        this.scene.fog = new THREE.FogExp2(0x2d1a24, 0.011);
+        this.hemiLight.color.setHex(0xfdba74);
+        this.hemiLight.groundColor.setHex(0x5c3428);
+        this.hemiLight.intensity = 1.25;
+        this.mainLight.color.setHex(0xffd2a6);
+        this.mainLight.intensity = 1.65;
+        this.frontBounce.color.setHex(0xfed7aa);
+        this.frontBounce.intensity = 0.92;
+        this.duskRim.color.setHex(0x60a5fa);
+        this.duskRim.intensity = 1.1;
+        this.tubeFill.intensity = 0;
+      } else {
+        this.scene.background = new THREE.Color(0xd99262);
+        this.scene.fog = new THREE.FogExp2(0xd99262, 0.0085);
+        this.hemiLight.color.setHex(0xffedd5);
+        this.hemiLight.groundColor.setHex(0xb46d46);
+        this.hemiLight.intensity = 1.78;
+        this.mainLight.color.setHex(0xfff1d6);
+        this.mainLight.intensity = 2.15;
+        this.frontBounce.color.setHex(0xfff4e0);
+        this.frontBounce.intensity = 1.18;
+        this.duskRim.color.setHex(0xf97316);
+        this.duskRim.intensity = 1.05;
+        this.tubeFill.intensity = 0;
+      }
+      return;
+    }
+
+    this.scene.background = new THREE.Color(0x0b0e19);
+    this.scene.fog = null;
     if (isNight) {
       this.hemiLight.color.setHex(0xdbeafe);
       this.hemiLight.groundColor.setHex(0x64748b);
@@ -671,8 +810,11 @@ export class Arena3D {
     this.fanGroup.rotation.y += dt * 2.2;
     this.fanShadow.rotation.z = -this.fanGroup.rotation.y;
 
-    // Subtle tube-light flicker during Supers
-    if (this.superDimActive && !this.lowGraphics) {
+    // Subtle tube-light flicker during Supers (Room 6 only)
+    const isGeo = this.activeArena === 'geonosis' && this.geonosisLoaded;
+    if (isGeo) {
+      this.tubeFill.intensity = 0;
+    } else if (this.superDimActive && !this.lowGraphics) {
       this.tubeFill.intensity = 2.6 + Math.sin(this.time * 45) * 0.45;
     } else {
       this.tubeFill.intensity = 3.2;

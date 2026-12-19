@@ -829,3 +829,52 @@ html, body, #app {
 .footer-credit {
   opacity: 0.78;
 }
+
+/* ================= ARENA SELECTOR BAR ================= */
+.arena-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.arena-bar-label {
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.12em;
+  color: var(--text-muted);
+}
+
+.arena-chip {
+  background: rgba(255, 255, 255, 0.08);
+  color: #e2e8f0;
+  border: 1.5px solid rgba(255, 255, 255, 0.18);
+  border-radius: 999px;
+  padding: 5px 14px;
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  cursor: pointer;
+  transition: transform 0.12s ease, background 0.15s ease, border-color 0.15s ease;
+}
+
+.arena-chip:hover {
+  background: rgba(255, 255, 255, 0.16);
+  transform: translateY(-1px);
+}
+
+.arena-chip.active {
+  background: linear-gradient(135deg, #f59e0b, #d97706);
+  color: #0b0d12;
+  border-color: #fde68a;
+  box-shadow: 0 0 14px rgba(245, 158, 11, 0.45);
+}
+
+.arena-load-status {
+  font-size: 11px;
+  font-weight: 700;
+  color: #fde047;
+  padding-left: 4px;
+}

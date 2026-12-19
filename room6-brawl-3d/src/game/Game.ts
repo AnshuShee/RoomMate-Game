@@ -7,7 +7,7 @@ import { preloadAllFighters, probeRealPortrait } from './AssetLoader';
 import { AudioSystem } from './AudioSystem';
 import { Particles3D } from './Particles3D';
 import { PhysicsWorld } from './PhysicsWorld';
-import { Arena3D } from './Arena3D';
+import { Arena3D, type ArenaId } from './Arena3D';
 import { Fighter3D, MAX_HP, type GameHooks, type Projectile3D } from './Fighter3D';
 import { InputManager } from './InputManager';
 import { AIController, type CpuDifficulty } from './AIController';
@@ -130,7 +130,7 @@ export class Game {
     this.scene.environmentIntensity = 0.72;
     pmrem.dispose();
 
-    this.camera = new THREE.PerspectiveCamera(48, window.innerWidth / window.innerHeight, 0.1, 60);
+    this.camera = new THREE.PerspectiveCamera(48, window.innerWidth / window.innerHeight, 0.1, 180);
     this.camera.position.set(0, 2.3, 8.2);
 
     this.arena = new Arena3D(this.scene);
@@ -236,6 +236,9 @@ export class Game {
 
   private handleNetPacket(pkt: NetPacket): void {
     if (pkt.kind === 'SELECT_SYNC') {
+      if (pkt.arenaId && pkt.arenaId !== this.arena.getArena()) {
+        void this.selectArena(pkt.arenaId, false);
+      }
       if (this.online.role === 'host') {
         this.p2Pick = pkt.pickIdx;
         this.p2Ready = pkt.ready;
@@ -610,6 +613,25 @@ export class Game {
       this.applyGraphics((e.target as HTMLSelectElement).value as GfxQuality);
     });
 
+    const arenaSel = document.getElementById('select-arena') as HTMLSelectElement | null;
+    try {
+      const savedArena = localStorage.getItem('room6brawl_arena');
+      if (savedArena === 'geonosis' || savedArena === 'room6') {
+        if (arenaSel) arenaSel.value = savedArena;
+        if (savedArena === 'geonosis') void this.selectArena('geonosis', false);
+      }
+    } catch {}
+    arenaSel?.addEventListener('change', (e) => {
+      const a = (e.target as HTMLSelectElement).value === 'geonosis' ? 'geonosis' : 'room6';
+      void this.selectArena(a, true);
+    });
+    document.querySelectorAll<HTMLElement>('[data-arena]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const a: ArenaId = btn.dataset.arena === 'geonosis' ? 'geonosis' : 'room6';
+        void this.selectArena(a, true);
+      });
+    });
+
     const lightSel = document.getElementById('select-lighting') as HTMLSelectElement | null;
     if (lightSel) {
       try {
@@ -644,6 +666,33 @@ export class Game {
         toggleMute();
       }
     });
+  }
+
+  private async selectArena(id: ArenaId, syncNet: boolean): Promise<void> {
+    const statusEl = document.getElementById('arena-load-status');
+    const arenaSel = document.getElementById('select-arena') as HTMLSelectElement | null;
+    const startBtn = document.getElementById('btn-start-match') as HTMLButtonElement | null;
+    if (startBtn && id === 'geonosis') startBtn.disabled = true;
+
+    await this.arena.setArena(id, (msg) => {
+      if (statusEl) {
+        statusEl.textContent = msg;
+        statusEl.classList.toggle('hidden', !msg);
+      }
+    });
+
+    if (startBtn) startBtn.disabled = false;
+    const actual = this.arena.getArena();
+    if (arenaSel) arenaSel.value = actual;
+    document.querySelectorAll<HTMLElement>('[data-arena]').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.arena === actual);
+    });
+    try {
+      localStorage.setItem('room6brawl_arena', actual);
+    } catch {}
+    if (syncNet && this.mode === 'online' && this.online.role === 'host') {
+      this.online.send({ kind: 'SELECT_SYNC', pickIdx: this.p1Pick, ready: this.p1Ready, arenaId: actual });
+    }
   }
 
   private bindStartupAndLegal(): void {
@@ -866,7 +915,8 @@ export class Game {
     const p2Badge = document.getElementById('p2-badge');
     if (p2Badge) p2Badge.textContent = this.mode === 'pvp' || this.mode === 'online' ? 'P2' : this.mode === 'practice' ? 'DUMMY' : 'BOT';
     document.getElementById('round-label')!.textContent = this.mode === 'practice' ? 'PRACTICE' : `ROUND ${this.round}`;
-    this.setNews(`${p1Cfg.name.toUpperCase()} VS ${p2Cfg.name.toUpperCase()} — FIGHT FOR THE TOP BUNK!`);
+    const stageName = this.arena.getArena() === 'geonosis' ? 'GEONOSIS COLOSSEUM' : 'ROOM 6';
+    this.setNews(`${p1Cfg.name.toUpperCase()} VS ${p2Cfg.name.toUpperCase()} — LIVE AT ${stageName}!`);
 
     if (this.round === 1) {
       this.phase = 'vs';
