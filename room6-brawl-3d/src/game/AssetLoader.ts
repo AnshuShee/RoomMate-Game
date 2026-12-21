@@ -107,7 +107,7 @@ export function loadFighterModel(id: FighterId): Promise<THREE.Group | null> {
 
   const fetchWithRetry = (attempt: number): Promise<THREE.Group | null> =>
     new Promise((resolve) => {
-      const url = attempt === 0 ? `./models/${id}.glb?v=9` : `./models/${id}.glb?v=9&r=${attempt}`;
+      const url = attempt === 0 ? `./models/${id}.glb?v=10` : `./models/${id}.glb?v=10&r=${attempt}`;
       gltfLoader.load(
         url,
         (gltf) => {
