@@ -74,7 +74,7 @@ export interface Fighter3DMeta {
   };
 }
 
-export const ARENA_HALF_WIDTH = 6.8;
+export const ARENA_HALF_WIDTH = 5.4;
 
 /**
  * Single source of truth for all 6 Room 6 Brawl 3D fighters:

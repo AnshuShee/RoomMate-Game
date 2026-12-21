@@ -83,10 +83,15 @@ interface Afterimage {
 }
 
 export const MAX_HP = 180;
-const GROUND_ACCEL = 44;
-const GROUND_FRICTION = 30;
-const AIR_ACCEL = 16;
-const SLIDE_FRICTION = 10;
+const GROUND_ACCEL = 105;       // Reaches top walk speed in ~2–3 frames
+const GROUND_FRICTION = 72;     // Razor-sharp arcade stopping
+const TURN_ACCEL_MULT = 1.65;   // Instant directional reversal
+const AIR_ACCEL = 24;
+const SLIDE_FRICTION = 12;
+const DASH_SPEED_MULT = 1.9;
+const DASH_DURATION = 0.2;
+const DASH_COOLDOWN = 0.34;
+const DOUBLE_TAP_WINDOW = 0.24;
 const STAGE_MIN_X = -ARENA_HALF_WIDTH;
 const STAGE_MAX_X = ARENA_HALF_WIDTH;
 const FREEZE_TINT = new THREE.Color(0x64748b);
@@ -145,6 +150,22 @@ export class Fighter3D {
   private introRing: THREE.Mesh | null = null;
   private introParticleTimer = 0;
 
+  // Responsive locomotion & smooth transition state
+  private walkPhase = 0;
+  private curYaw = Math.PI * 0.36;
+  private curHipDropY = 0;
+  private curOffsetX = 0;
+  private curOffsetY = 0;
+  private curRotZ = 0;
+  private prevLeft = false;
+  private prevRight = false;
+  private lastLeftTap = -999;
+  private lastRightTap = -999;
+  private dashTimer = 0;
+  private dashCooldown = 0;
+  private dashDir: 1 | -1 = 1;
+  private coyoteTimer = 0;
+
   private spriteMesh!: THREE.Mesh;
   private spriteMat!: THREE.MeshStandardMaterial;
   private shadowMesh!: THREE.Mesh;
@@ -182,6 +203,16 @@ export class Fighter3D {
   >();
   private glbModelRef: THREE.Group | null = null;
   private glbHandBone: THREE.Bone | null = null;
+  private glbWeaponTipObj: THREE.Object3D | null = null;
+  private glbWeaponShaftObj: THREE.Object3D | null = null;
+  private glbWeaponTipLocal = new THREE.Vector3();
+  private glbWeaponShaftLocal = new THREE.Vector3();
+  private tmpWeaponTipWorld = new THREE.Vector3();
+  private tmpWeaponShaftWorld = new THREE.Vector3();
+  private bhalaDebugLogged = false;
+  private souvikSkullMat: THREE.MeshStandardMaterial | null = null;
+  private souvikSkullLight: THREE.PointLight | null = null;
+  private souvikSkullThrownTimer = 0;
   private glbLastDt = 0.016;
   private tmpQuat = new THREE.Quaternion();
   private tmpEuler = new THREE.Euler(0, 0, 0, 'YXZ');
@@ -204,6 +235,7 @@ export class Fighter3D {
     this.playerNum = playerNum;
     this.x = startX;
     this.facing = playerNum === 1 ? 1 : -1;
+    this.curYaw = this.facing === 1 ? Math.PI * 0.36 : -Math.PI * 0.36;
     this.accentColor.setHex(cfg.color);
 
     this.buildBillboard();
@@ -282,15 +314,32 @@ export class Fighter3D {
         if (obj.name === 'Hand_R') this.glbHandBone = obj;
       }
       if (obj instanceof THREE.Mesh) {
+        const lname = obj.name.toLowerCase();
+        const isBhalaOrSpear = lname.includes('bhala') || lname.includes('spear') || lname.includes('shaft');
+        if (isBhalaOrSpear) {
+          obj.visible = true;
+          obj.frustumCulled = false;
+        }
+        if (obj.geometry && !obj.geometry.attributes.normal) {
+          obj.geometry.computeVertexNormals();
+        }
         obj.castShadow = true;
         obj.receiveShadow = false; // Lightweight for low-end GPUs
         const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
         const cloned = mats.map((m) => {
           const c = m.clone();
           if (c instanceof THREE.MeshStandardMaterial) {
-            // Smooth, clean texture filtering (prevents pixelated/shimmery skin, runes & lettering)
+            // Smooth, accurate texture filtering & colorSpace (zero washed-out glare on skin/cloth!)
+            const isMetalWeapon =
+              obj.name.includes('Bhala_Blade') ||
+              obj.name.includes('Bhala_Socket') ||
+              lname.includes('nozzle') ||
+              lname.includes('spray');
             c.flatShading = false;
-            c.envMapIntensity = 1.05;
+            c.side = THREE.DoubleSide;
+            c.envMapIntensity = 0.22;
+            if (c.map) c.map.colorSpace = THREE.SRGBColorSpace;
+            if (c.emissiveMap) c.emissiveMap.colorSpace = THREE.SRGBColorSpace;
             const maps = [c.map, c.emissiveMap, c.roughnessMap, c.metalnessMap, c.normalMap, c.bumpMap];
             for (const tex of maps) {
               if (tex) {
@@ -300,11 +349,19 @@ export class Fighter3D {
                 tex.needsUpdate = true;
               }
             }
-            // Gentle linear warm albedo lift so 3D skin tones match the room & reference photos cleanly (works even when base color is 1,1,1)
-            c.color.setRGB(c.color.r * 1.22, c.color.g * 1.18, c.color.b * 1.14);
-            // Avoid overly dark/harsh plastic specular on unmapped props
-            if (!c.roughnessMap && c.metalness < 0.4) {
-              c.roughness = Math.max(c.roughness, 0.56);
+            const isEmissiveProp = obj.name.includes('Skull') || obj.name.includes('Rune');
+            if (isMetalWeapon) {
+              c.metalness = Math.max(c.metalness, 0.75);
+              c.roughness = Math.min(c.roughness, 0.34);
+            } else {
+              // Strictly matte skin, cloth, and hair; remove stray aoMap/normalMap blotches
+              c.metalness = 0;
+              c.roughness = 0.88;
+              c.aoMap = null;
+              c.normalMap = null;
+            }
+            if (!isEmissiveProp) {
+              c.emissiveIntensity = 0;
             }
             c.needsUpdate = true;
             this.glbMatStates.push({
@@ -317,6 +374,55 @@ export class Fighter3D {
           return c;
         });
         obj.material = Array.isArray(obj.material) ? cloned : cloned[0];
+      }
+      if (this.id === 'atul' && obj.name === 'Atul_Bhala_Top') {
+        // Flip 180° on pointing axis so the sharp Bhala_Blade tip faces FORWARD toward the opponent!
+        obj.rotation.x += Math.PI;
+        // Attach a clean full-length matte-wood lower shaft so the bhala is always one complete spear!
+        if (!obj.getObjectByName('Bhala_LowerShaft_Fallback')) {
+          const lowerShaft = new THREE.Mesh(
+            new THREE.CylinderGeometry(0.021, 0.017, 1.45, 10),
+            new THREE.MeshStandardMaterial({
+              color: 0x5c3d28,
+              roughness: 0.88,
+              metalness: 0,
+              side: THREE.DoubleSide,
+            })
+          );
+          lowerShaft.name = 'Bhala_LowerShaft_Fallback';
+          lowerShaft.frustumCulled = false;
+          lowerShaft.castShadow = true;
+          lowerShaft.position.set(0, -0.72, 0);
+          obj.add(lowerShaft);
+        }
+      }
+      if (this.id === 'atul' && obj.name === 'Bhala_UpperShaft') {
+        this.glbWeaponShaftObj = obj;
+        if (obj instanceof THREE.Mesh && obj.geometry) {
+          obj.geometry.computeBoundingBox();
+          const bb = obj.geometry.boundingBox;
+          if (bb) {
+            this.glbWeaponShaftLocal.set(
+              (bb.min.x + bb.max.x) * 0.5,
+              bb.min.y,
+              (bb.min.z + bb.max.z) * 0.5
+            );
+          }
+        }
+      }
+      if (this.id === 'atul' && obj.name === 'Bhala_Blade') {
+        this.glbWeaponTipObj = obj;
+        if (obj instanceof THREE.Mesh && obj.geometry) {
+          obj.geometry.computeBoundingBox();
+          const bb = obj.geometry.boundingBox;
+          if (bb) {
+            this.glbWeaponTipLocal.set(
+              (bb.min.x + bb.max.x) * 0.5,
+              bb.max.y,
+              (bb.min.z + bb.max.z) * 0.5
+            );
+          }
+        }
       }
       if (obj.name.startsWith('Souvik_Skull') || obj.name.startsWith('Skull_Rune_')) {
         this.glbSkullParts.push({
@@ -332,6 +438,43 @@ export class Fighter3D {
     this.glbModelRef = model;
     this.glbRoot = root;
     this.group.add(root);
+
+    // Attach glowing 3D purple skull fallback ONLY if the GLB didn't already export Souvik_Skull!
+    if (this.id === 'souvik' && !model.getObjectByName('Souvik_Skull')) {
+      const rightHand =
+        this.glbHandBone ??
+        (model.getObjectByName('mixamorig:RightHand') as THREE.Bone | undefined) ??
+        (model.getObjectByName('Hand_R') as THREE.Bone | undefined);
+      if (rightHand) {
+        const skullGroup = new THREE.Group();
+        const skullMat = new THREE.MeshStandardMaterial({
+          color: 0xd8b4fe,
+          emissive: 0xa855f7,
+          emissiveIntensity: 1.25,
+          roughness: 0.48,
+          metalness: 0.05,
+        });
+        const eyeMat = new THREE.MeshBasicMaterial({ color: 0x1e1b4b });
+        const cranium = new THREE.Mesh(new THREE.SphereGeometry(0.095, 14, 12), skullMat);
+        cranium.scale.set(0.95, 1.05, 1.08);
+        const jaw = new THREE.Mesh(new THREE.BoxGeometry(0.095, 0.068, 0.088), skullMat);
+        jaw.position.set(0, -0.072, 0.025);
+        const eyeL = new THREE.Mesh(new THREE.SphereGeometry(0.022, 8, 8), eyeMat);
+        eyeL.position.set(-0.034, 0.008, 0.082);
+        const eyeR = new THREE.Mesh(new THREE.SphereGeometry(0.022, 8, 8), eyeMat);
+        eyeR.position.set(0.034, 0.008, 0.082);
+        const glowLight = new THREE.PointLight(0xa855f7, 0.9, 1.6);
+        glowLight.position.set(0, 0.04, 0.10);
+        skullGroup.add(cranium, jaw, eyeL, eyeR, glowLight);
+        // Scale to compensate for parent GLB model scaling so skull fits Souvik's palm naturally
+        const invScale = scale > 0.01 ? 1 / scale : 1;
+        skullGroup.scale.setScalar(invScale * 0.92);
+        skullGroup.position.set(0, invScale * 0.08, invScale * 0.12);
+        rightHand.add(skullGroup);
+        this.souvikSkullMat = skullMat;
+        this.souvikSkullLight = glowLight;
+      }
+    }
 
     // Hide 2.5D billboard & primitive prop rig so only the detailed 3D GLB renders
     this.spriteMesh.visible = false;
@@ -353,13 +496,25 @@ export class Fighter3D {
   }
 
   private buildBillboard(): void {
-    // Soft ground contact shadow blob
+    // Soft feathered radial ground contact shadow
+    const shCanvas = document.createElement('canvas');
+    shCanvas.width = 64;
+    shCanvas.height = 64;
+    const shCtx = shCanvas.getContext('2d')!;
+    const shGrad = shCtx.createRadialGradient(32, 32, 4, 32, 32, 30);
+    shGrad.addColorStop(0, 'rgba(0, 0, 0, 0.62)');
+    shGrad.addColorStop(0.55, 'rgba(0, 0, 0, 0.28)');
+    shGrad.addColorStop(1, 'rgba(0, 0, 0, 0)');
+    shCtx.fillStyle = shGrad;
+    shCtx.fillRect(0, 0, 64, 64);
+    const shTex = new THREE.CanvasTexture(shCanvas);
     this.shadowMesh = new THREE.Mesh(
-      new THREE.CircleGeometry(0.55, 16),
-      new THREE.MeshBasicMaterial({ color: 0x000000, transparent: true, opacity: 0.46, depthWrite: false })
+      new THREE.PlaneGeometry(1.45, 1.45),
+      new THREE.MeshBasicMaterial({ map: shTex, transparent: true, depthWrite: false })
     );
     this.shadowMesh.rotation.x = -Math.PI / 2;
-    this.shadowMesh.position.y = 0.02;
+    this.shadowMesh.position.y = 0.015;
+    this.shadowMesh.renderOrder = 1;
     this.group.add(this.shadowMesh);
 
     // 2.5D Cutout Plane lit by the 3D hostel room
@@ -600,7 +755,8 @@ export class Fighter3D {
     });
     const ring = new THREE.Mesh(ringGeo, ringMat);
     ring.rotation.x = -Math.PI / 2;
-    ring.position.y = 0.04;
+    ring.position.y = 0.03;
+    ring.renderOrder = 2;
     this.introRing = ring;
     this.introGroup.add(ring);
 
@@ -701,8 +857,8 @@ export class Fighter3D {
     const eyeR = eyeL.clone();
     eyeR.position.x = scale * 0.34;
     const halo = new THREE.Mesh(
-      new THREE.SphereGeometry(scale * 1.48, 10, 10),
-      new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.34, blending: THREE.AdditiveBlending, depthWrite: false })
+      new THREE.SphereGeometry(scale * 1.18, 10, 10),
+      new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.14, blending: THREE.AdditiveBlending, depthWrite: false })
     );
     g.add(cranium, jaw, eyeL, eyeR, halo);
     return g;
@@ -800,7 +956,11 @@ export class Fighter3D {
     this.group.position.set(this.x, this.y, 0.4);
     const s = Math.max(0.35, 1 - this.y / 3.5);
     this.shadowMesh.scale.setScalar(s);
-    this.shadowMesh.position.y = -this.y + 0.02;
+    this.shadowMesh.position.y = -this.y + 0.015;
+    if (this.introRing) {
+      this.introRing.position.y = -this.y + 0.03;
+      this.introRing.rotation.x = -Math.PI / 2;
+    }
     this.animateBillboard();
   }
 
@@ -841,11 +1001,11 @@ export class Fighter3D {
     this.animTime += dt;
     if (this.slideDustTimer > 0) this.slideDustTimer -= dt;
 
-    // Input buffer (0.14s) so combos & jump/super presses never get dropped during hitstun/recovery!
-    if (input.justSuper) { this.bufferedAction = 'super'; this.bufferTimer = 0.16; }
-    else if (input.justGrab) { this.bufferedAction = 'grab'; this.bufferTimer = 0.14; }
-    else if (input.justHeavy) { this.bufferedAction = 'heavy'; this.bufferTimer = 0.14; }
-    else if (input.justLight) { this.bufferedAction = 'light'; this.bufferTimer = 0.14; }
+    // 120ms Input Buffer so combos, jumps & supers fire on the first available frame!
+    if (input.justSuper) { this.bufferedAction = 'super'; this.bufferTimer = 0.12; }
+    else if (input.justGrab) { this.bufferedAction = 'grab'; this.bufferTimer = 0.12; }
+    else if (input.justHeavy) { this.bufferedAction = 'heavy'; this.bufferTimer = 0.12; }
+    else if (input.justLight) { this.bufferedAction = 'light'; this.bufferTimer = 0.12; }
     else if (input.justJump) { this.bufferedAction = 'jump'; this.bufferTimer = 0.12; }
     else if (this.bufferTimer > 0) {
       this.bufferTimer -= dt;
@@ -875,6 +1035,57 @@ export class Fighter3D {
     }
     if (this.speedBoostTimer > 0) this.speedBoostTimer -= dt;
     if (this.slipperyTimer > 0) this.slipperyTimer = Math.max(0, this.slipperyTimer - dt);
+    if (this.souvikSkullThrownTimer > 0) {
+      this.souvikSkullThrownTimer = Math.max(0, this.souvikSkullThrownTimer - dt);
+      for (const part of this.glbSkullParts) part.obj.visible = false;
+      if (this.souvikSkullThrownTimer === 0) {
+        // Skull magically returns to Souvik's hand!
+        for (const part of this.glbSkullParts) part.obj.visible = true;
+        if (this.glbHandBone) {
+          this.glbHandBone.updateWorldMatrix(true, false);
+          this.glbHandBone.getWorldPosition(this.tmpHandWorld);
+          hooks.particles.burst(this.tmpHandWorld.x, this.tmpHandWorld.y, 0.4, 0xa855f7, 7, 2.8);
+        }
+      }
+    }
+    if (this.dashTimer > 0) this.dashTimer = Math.max(0, this.dashTimer - dt);
+    if (this.dashCooldown > 0) this.dashCooldown = Math.max(0, this.dashCooldown - dt);
+    if (this.isGrounded) this.coyoteTimer = 0.08;
+    else if (this.coyoteTimer > 0) this.coyoteTimer = Math.max(0, this.coyoteTimer - dt);
+
+    // Double-tap Left/Right dash detection (works on Keyboard, Touch D-pad & Online Guest!)
+    const justLeft = input.left && !this.prevLeft;
+    const justRight = input.right && !this.prevRight;
+    this.prevLeft = input.left;
+    this.prevRight = input.right;
+    if (this.canAct && this.isGrounded && this.dashCooldown <= 0) {
+      if (justLeft) {
+        if (this.animTime - this.lastLeftTap <= DOUBLE_TAP_WINDOW) {
+          this.dashDir = -1;
+          this.dashTimer = DASH_DURATION;
+          this.dashCooldown = DASH_COOLDOWN;
+          this.lastLeftTap = -999;
+          this.vx = -this.meta.walkSpeed * DASH_SPEED_MULT;
+          hooks.particles.burst(this.x + 0.25, 0.08, 0.4, 0xe2e8f0, 5, 2.8);
+          hooks.audio.playJump();
+        } else {
+          this.lastLeftTap = this.animTime;
+        }
+      }
+      if (justRight) {
+        if (this.animTime - this.lastRightTap <= DOUBLE_TAP_WINDOW) {
+          this.dashDir = 1;
+          this.dashTimer = DASH_DURATION;
+          this.dashCooldown = DASH_COOLDOWN;
+          this.lastRightTap = -999;
+          this.vx = this.meta.walkSpeed * DASH_SPEED_MULT;
+          hooks.particles.burst(this.x - 0.25, 0.08, 0.4, 0xe2e8f0, 5, 2.8);
+          hooks.audio.playJump();
+        } else {
+          this.lastRightTap = this.animTime;
+        }
+      }
+    }
 
     // 2-frame white emissive hit-flash or attacker SHAKTI spotlight glow
     if (this.hitWhiteFrames > 0) {
@@ -963,9 +1174,9 @@ export class Fighter3D {
     }
 
     if (this.state === 'light' || this.state === 'heavy' || this.state === 'grab') {
-      // Fighting-game combo cancel: allow Light hit-recovery -> Heavy or Super, and Heavy hit-recovery -> Super!
+      // Combo Cancel Window: Light hit-recovery cancels smoothly into Heavy, Special, or Super!
       const prog = this.stateDuration > 0 ? this.stateTimer / this.stateDuration : 0;
-      if (this.attackHitApplied && prog >= 0.48) {
+      if (this.attackHitApplied && prog >= 0.44) {
         if (this.bufferedAction === 'super' && this.superMeter >= 100 && this.isGrounded) {
           this.bufferedAction = null;
           this.bufferTimer = 0;
@@ -976,6 +1187,12 @@ export class Fighter3D {
           this.bufferedAction = null;
           this.bufferTimer = 0;
           this.startHeavy(hooks);
+          return;
+        }
+        if (this.state === 'light' && this.bufferedAction === 'grab' && this.isGrounded) {
+          this.bufferedAction = null;
+          this.bufferTimer = 0;
+          this.startSpecial(hooks);
           return;
         }
       }
@@ -1037,49 +1254,64 @@ export class Fighter3D {
       if (this.state !== 'block') this.blockStartTimer = 0;
       this.blockStartTimer += dt;
       this.state = 'block';
-      this.vx = -this.facing * this.cfg.speed * 0.4;
+      // Planted defensive guard step (no awkward ice-sliding backward)
+      this.vx *= Math.pow(0.02, dt);
       this.applyPhysics(dt, hooks);
       this.animateBillboard();
       return;
     }
 
-    if (input.crouch && this.isGrounded) {
+    if (input.crouch && this.isGrounded && !input.justJump) {
       this.state = 'crouch';
-      this.vx = 0;
+      this.vx *= Math.pow(0.015, dt);
       this.applyPhysics(dt, hooks);
       this.animateBillboard();
       return;
     }
 
     const spd = this.meta.walkSpeed * (this.speedBoostTimer > 0 ? 1.35 : 1);
-    const targetVx = input.left && !input.right ? -spd : input.right && !input.left ? spd : 0;
+    const targetVx =
+      this.dashTimer > 0
+        ? this.dashDir * this.meta.walkSpeed * DASH_SPEED_MULT
+        : input.left && !input.right
+        ? -spd
+        : input.right && !input.left
+        ? spd
+        : 0;
+
     if (this.isGrounded) {
-      const fric = this.slipperyTimer > 0 ? GROUND_FRICTION * 0.42 : GROUND_FRICTION;
-      const rate = targetVx !== 0 ? GROUND_ACCEL : fric;
+      const fric = this.slipperyTimer > 0 ? GROUND_FRICTION * 0.38 : GROUND_FRICTION;
+      const reversing = targetVx !== 0 && Math.sign(targetVx) !== Math.sign(this.vx) && Math.abs(this.vx) > 0.2;
+      const rate = targetVx !== 0 ? GROUND_ACCEL * (reversing ? TURN_ACCEL_MULT : 1) : fric;
       if (Math.abs(targetVx - this.vx) <= rate * dt) this.vx = targetVx;
       else this.vx += Math.sign(targetVx - this.vx) * rate * dt;
     } else {
-      // Committed jump arc with responsive air steering
+      // Crisp air steering + fast-fall when holding down!
       if (targetVx !== 0) {
         const diff = targetVx - this.vx;
         this.vx += Math.sign(diff) * Math.min(Math.abs(diff), AIR_ACCEL * dt);
       } else {
-        this.vx *= Math.pow(0.86, dt * 6);
+        this.vx *= Math.pow(0.88, dt * 6);
+      }
+      if (input.crouch && this.vy < 2.0) {
+        this.gravityScale = 1.65;
       }
     }
 
-    if ((input.justJump || this.bufferedAction === 'jump') && this.isGrounded) {
+    if ((input.justJump || this.bufferedAction === 'jump') && (this.isGrounded || this.coyoteTimer > 0)) {
       this.bufferedAction = null;
       this.bufferTimer = 0;
+      this.coyoteTimer = 0;
+      this.dashTimer = 0;
       this.vy = this.meta.jumpForce;
-      // Carry forward dash momentum cleanly into jump!
-      this.vx *= 1.12;
+      // Carry momentum cleanly into jump!
+      this.vx *= 1.1;
       this.state = 'jump';
       this.landSquashTimer = 0;
-      hooks.particles.burst(this.x, 0.08, 0.4, 0xe2e8f0, 4, 2.2);
+      hooks.particles.burst(this.x, 0.08, 0.4, 0xe2e8f0, 5, 2.5);
       hooks.audio.playJump();
     } else if (this.isGrounded) {
-      this.state = Math.abs(this.vx) > 0.25 ? 'walk' : 'idle';
+      this.state = Math.abs(this.vx) > 0.22 ? 'walk' : 'idle';
     } else {
       this.state = 'jump';
     }
@@ -1108,15 +1340,28 @@ export class Fighter3D {
     this.skullLagX += this.skullLagVx * dt;
     this.skullLagY += this.skullLagVy * dt;
 
-    // Integrate motion with per-fighter gravity & per-move gravity scale
+    // Grounded knockback slide friction during hitstun so fighters stop with crisp weight
+    if (this.isGrounded && this.state === 'hitstun') {
+      const hitFric = this.slipperyTimer > 0 ? 5.5 : 13.5;
+      if (Math.abs(this.vx) <= hitFric * dt) this.vx = 0;
+      else this.vx -= Math.sign(this.vx) * hitFric * dt;
+    }
+
+    // Integrate motion with asymmetric jump gravity (1.45x downward so jumps snap down decisively!)
+    const fallMult = this.vy < 0 && this.state === 'jump' ? 1.45 : 1.0;
     this.x += this.vx * dt;
-    this.vy -= this.meta.gravity * this.gravityScale * dt;
+    this.vy -= this.meta.gravity * this.gravityScale * fallMult * dt;
     this.y += this.vy * dt;
 
-    // Trailing dust puffs when sliding fast across the tiled hostel floor
-    if (this.isGrounded && Math.abs(this.vx) > 3.2 && this.slideDustTimer <= 0 && (this.state === 'hitstun' || this.state === 'ko' || this.state === 'super')) {
-      hooks.particles.burst(this.x - Math.sign(this.vx) * 0.25, 0.06, 0.4, 0xd6d3d1, 2, 1.4);
-      this.slideDustTimer = 0.065;
+    // Velocity-matched footstep/dash dust trail
+    if (
+      this.isGrounded &&
+      Math.abs(this.vx) > 3.2 &&
+      this.slideDustTimer <= 0 &&
+      (this.state === 'hitstun' || this.state === 'ko' || this.state === 'super' || this.dashTimer > 0)
+    ) {
+      hooks.particles.burst(this.x - Math.sign(this.vx) * 0.25, 0.06, 0.4, 0xd6d3d1, 2, 1.6);
+      this.slideDustTimer = this.dashTimer > 0 ? 0.055 : 0.065;
     }
 
     // Ground collision + bounce for launched fighters!
@@ -1136,8 +1381,8 @@ export class Fighter3D {
         } else {
           this.vy = 0;
           this.groundBounceReady = false;
-          this.landSquashStrength = Math.min(0.22, Math.max(0.08, Math.abs(prevVy) * 0.018));
-          this.landSquashTimer = 0.14;
+          this.landSquashStrength = Math.min(0.20, Math.max(0.08, Math.abs(prevVy) * 0.016));
+          this.landSquashTimer = 0.08;
           hooks.particles.burst(this.x, 0.08, 0.4, 0xd6d3d1, Math.abs(prevVy) > 7 ? 7 : 4, 2.5);
         }
       } else {
@@ -1166,24 +1411,30 @@ export class Fighter3D {
 
     const s = Math.max(0.35, 1 - this.y / 3.5);
     this.shadowMesh.scale.setScalar(s);
-    this.shadowMesh.position.y = -this.y + 0.02;
+    this.shadowMesh.position.y = -this.y + 0.015;
+    if (this.introRing) {
+      this.introRing.position.y = -this.y + 0.03;
+      this.introRing.rotation.x = -Math.PI / 2;
+    }
   }
 
   private easePhase(t: number): number {
     const c = Math.max(0, Math.min(1, t));
     if (this.id === 'souvik') {
-      return c * c * (3 - 2 * c); // Smooth mystical float
+      // Smooth mystical easeInOutQuad
+      return c < 0.5 ? 2 * c * c : 1 - Math.pow(-2 * c + 2, 2) / 2;
     }
     if (this.id === 'saptak') {
-      return 1 - Math.pow(1 - c, 3); // Rotational whip
+      return c === 1 ? 1 : 1 - Math.pow(2, -10 * c); // Snappy easeOutExpo rotational whip
     }
     if (this.id === 'anshu') {
       return Math.sin(c * Math.PI * 0.5); // Bouncy athletic arc
     }
     if (this.id === 'rakshit') {
-      return Math.min(1, c * 1.15); // Pressurized snap
+      return c === 1 ? 1 : 1 - Math.pow(2, -9 * c); // Pressurized snap
     }
-    return c; // Snappy linear for Atul & Arjun
+    // Crisp easeOutExpo snap for Atul & Arjun strikes!
+    return c === 1 ? 1 : 1 - Math.pow(2, -10 * c);
   }
 
   private setBoneTarget(
@@ -1196,14 +1447,29 @@ export class Fighter3D {
   ): void {
     const entry = this.glbBones.get(name);
     if (!entry) return;
-    // Frame-rate-independent exponential smoothing for silky-smooth motion across 30/60/120Hz!
-    const t = 1 - Math.exp(-speed * dt);
-    entry.curPitch += (pitchX - entry.curPitch) * t;
-    entry.curYaw += (yawY - entry.curYaw) * t;
-    entry.curRoll += (rollZ - entry.curRoll) * t;
+    // Clamp extreme procedural angles so dhoti/sleeves/limbs never stretch or tear into spikes!
+    let p = pitchX;
+    let y = yawY;
+    let r = rollZ;
+    if (name === 'Thigh_R' || name === 'Thigh_L') {
+      p = THREE.MathUtils.clamp(p, -0.95, 0.72);
+      r = THREE.MathUtils.clamp(r, -0.35, 0.35);
+    } else if (name === 'Shin_R' || name === 'Shin_L') {
+      p = THREE.MathUtils.clamp(p, 0, 1.15);
+    } else if (name === 'UpperArm_R' || name === 'UpperArm_L') {
+      p = THREE.MathUtils.clamp(p, -1.65, 0.65);
+      r = THREE.MathUtils.clamp(r, -0.78, 0.78);
+    } else if (name === 'Forearm_R' || name === 'Forearm_L') {
+      p = THREE.MathUtils.clamp(p, -1.55, 0.08);
+    } else if (name === 'Hand_R' || name === 'Hand_L') {
+      p = THREE.MathUtils.clamp(p, -0.95, 0.95);
+    }
+    // Smooth frame-rate-independent damping via THREE.MathUtils.damp
+    entry.curPitch = THREE.MathUtils.damp(entry.curPitch, p, speed, dt);
+    entry.curYaw = THREE.MathUtils.damp(entry.curYaw, y, speed, dt);
+    entry.curRoll = THREE.MathUtils.damp(entry.curRoll, r, speed, dt);
 
     // Convert clean model-space Euler (pitchX forward/back, yawY twist, rollZ side) into bone's local rest space!
-    // In glTF (+Y Up, front +Z): pitchX < 0 lifts a hanging arm/leg FORWARD toward +Z; pitchX > 0 bends a knee BACKWARD!
     this.tmpEuler.set(entry.curPitch, entry.curYaw, entry.curRoll, 'YXZ');
     this.tmpQuat.setFromEuler(this.tmpEuler);
     this.tmpDeltaQ.copy(entry.restWorldInvQ).multiply(this.tmpQuat).multiply(entry.restWorldQ);
@@ -1231,7 +1497,7 @@ export class Fighter3D {
     let hipDropY = 0;
 
     const prog = this.stateDuration > 0 ? Math.min(1, this.stateTimer / this.stateDuration) : 0;
-    const speedRatio = Math.min(1.4, Math.abs(this.vx) / Math.max(1, this.cfg.speed));
+    const speedRatio = Math.min(1.8, Math.abs(this.vx) / Math.max(1, this.meta.walkSpeed));
     const isAtul = this.id === 'atul';
     const isArjun = this.id === 'arjun';
     const isAnshu = this.id === 'anshu';
@@ -1244,12 +1510,12 @@ export class Fighter3D {
     let chestY = isArjun ? -0.22 : isAnshu ? -0.10 : isSaptak ? -0.24 : isRakshit ? -0.16 : -0.14, chestR = 0;
     let headP = -0.08, headY = isArjun ? 0.22 : isAnshu ? 0.10 : isSaptak ? 0.24 : isRakshit ? 0.16 : 0.14, headR = 0;
 
-    // Right arm (Rakshit: chrome jet spray aimed slightly forward!)
-    let uaRP = isAtul ? -0.45 : isArjun ? -0.82 : isAnshu ? -0.34 : isSaptak ? -0.48 : isRakshit ? -0.68 : -0.58;
+    // Right arm (Atul: bhala angled diagonally upward/forward in guard; Rakshit: chrome jet spray forward!)
+    let uaRP = isAtul ? -0.62 : isArjun ? -0.82 : isAnshu ? -0.34 : isSaptak ? -0.48 : isRakshit ? -0.68 : -0.58;
     let uaRY = isArjun ? 0.22 : 0.12;
     let uaRR = isAtul ? -0.14 : isAnshu ? -0.28 : isSaptak ? -0.16 : isRakshit ? -0.10 : -0.12;
-    let faRP = isAtul ? -0.35 : isArjun ? -1.42 : isAnshu ? -0.68 : isSaptak ? -0.62 : isRakshit ? -0.48 : -0.95, faRY = 0, faRR = 0;
-    let haRP = isAtul ? 0.18 : isSaptak ? -0.24 : 0, haRY = 0, haRR = 0;
+    let faRP = isAtul ? -0.52 : isArjun ? -1.42 : isAnshu ? -0.68 : isSaptak ? -0.62 : isRakshit ? -0.48 : -0.95, faRY = 0, faRR = 0;
+    let haRP = isAtul ? -0.28 : isSaptak ? -0.24 : 0, haRY = 0, haRR = 0;
 
     // Left arm (high boxer guard / footballer balance / cricket lead hand)
     let uaLP = isArjun ? -0.92 : isAnshu ? -0.38 : isSaptak ? -0.62 : -0.68;
@@ -1272,14 +1538,15 @@ export class Fighter3D {
       thRP = -0.3; shRP = 0.45; thLP = 0.25; shLP = 0.2;
       blendSpeed = 10;
     } else if (this.state === 'victory') {
-      // Celebratory winning bounce pose!
-      const hop = Math.abs(Math.sin(this.animTime * 5.2));
-      offsetY = hop * 0.16;
-      spineP = -0.10; chestP = -0.08; headP = -0.12;
-      uaRP = -2.25; uaRR = -0.35; faRP = -0.25;
-      uaLP = -2.18; uaLR = 0.35; faLP = -0.25;
-      thRP = -0.24; shRP = 0.32; thLP = 0.22; shLP = 0.22;
-      blendSpeed = 14;
+      // Grounded celebratory pose: diagonal forward arm/bhala angle (prevents sleeve/dhoti tearing!)
+      const hop = Math.abs(Math.sin(this.animTime * 4.5));
+      offsetY = hop * 0.08;
+      spineP = -0.04; chestP = -0.04; headP = -0.06;
+      uaRP = isAtul ? -1.18 : -1.42; uaRR = -0.22; faRP = -0.38;
+      haRP = isAtul ? -0.32 : 0;
+      uaLP = -1.22; uaLR = 0.22; faLP = -0.45;
+      thRP = -0.22; shRP = 0.28; thLP = 0.20; shLP = 0.18;
+      blendSpeed = 10;
     } else if (this.state === 'intro') {
       // Unique 2.5s pre-match intro poses matching each roommate's personality!
       if (this.id === 'souvik') {
@@ -1420,7 +1687,7 @@ export class Fighter3D {
         chestY = -0.42 * e;
         spineP = 0.12 * e;
         uaRP = isAtul ? -0.15 : -0.25; faRP = -1.35;
-        haRP = isAtul ? 0.55 : 0;
+        haRP = isAtul ? -0.25 : 0;
         uaLP = isArjun ? -1.42 * e : -0.78; faLP = isArjun ? -0.10 : -1.15;
         thRP = 0.18; thLP = -0.24; shLP = 0.28;
       } else if (prog < 0.68) {
@@ -1430,7 +1697,8 @@ export class Fighter3D {
         spineP = 0.22 * e;
         offsetX = this.facing * (isAtul ? 0.24 : isArjun ? 0.22 : 0.18) * e;
         if (isAtul) {
-          uaRP = -1.28 * e; faRP = -0.15; haRP = 0.92 * e; // Spears straight horizontally forward!
+          // Thrust horizontally forward so the sharp top spearhead tip hits the opponent!
+          uaRP = -1.35 * e; faRP = -0.12; haRP = -0.18 * e;
         } else if (isArjun) {
           uaRP = -1.52 * e; faRP = -0.04; // Snappy straight boxing cross!
           uaLP = -0.68; faLP = -1.52;
@@ -1505,7 +1773,7 @@ export class Fighter3D {
         chestY = -0.58 * e;
         spineP = -0.12 * e;
         if (isAtul) {
-          uaRP = -0.22; uaRR = -0.68 * e; faRP = -0.35; haRP = 0.45;
+          uaRP = -0.22; uaRR = -0.68 * e; faRP = -0.35; haRP = -0.45;
         } else {
           uaRP = -0.35; uaRR = -0.45 * e; faRP = -1.15;
           uaLP = -0.35; uaLR = 0.45 * e; faLP = -1.15;
@@ -1518,8 +1786,8 @@ export class Fighter3D {
         spineP = 0.26 * e;
         offsetX = this.facing * 0.26 * e;
         if (isAtul) {
-          // Wide horizontal sweeping Bhala slash!
-          uaRP = -1.18; uaRR = 0.48 * e; faRP = -0.12; haRP = 1.05 * e;
+          // Wide horizontal sweeping Bhala slash with the top spearhead blade leading!
+          uaRP = -1.18; uaRR = 0.48 * e; faRP = -0.12; haRP = -0.35 * e;
         } else if (isArjun) {
           // Wide bare-knuckle boxing hook with massive hip/shoulder torque!
           uaRP = -1.32; uaRR = 0.55 * e; faRP = -0.88;
@@ -1595,13 +1863,13 @@ export class Fighter3D {
           const e = this.easePhase(prog / 0.22);
           hipDropY = -0.24 * e;
           spineP = 0.32 * e; chestY = -0.45 * e;
-          uaRP = -0.18; faRP = -1.15; haRP = 0.95 * e;
+          uaRP = -0.18; faRP = -1.15; haRP = -0.35 * e;
           thRP = 0.34; shRP = 0.65; thLP = -0.58; shLP = 0.85;
           rotY = this.facing === 1 ? Math.PI * 0.20 : -Math.PI * 0.20;
         } else if (prog < 0.68) {
           hipDropY = -0.14;
           spineP = 0.36; chestY = 0.42;
-          uaRP = -1.46; faRP = -0.04; haRP = 1.32; // Full spear thrust straight forward!
+          uaRP = -1.38; faRP = -0.06; haRP = -0.32; // Full spear thrust with top blade leading!
           uaLP = 0.32; faLP = -0.45;
           thLP = -0.68; shLP = 0.52;
           thRP = 0.58; shRP = 0.12;
@@ -1612,8 +1880,8 @@ export class Fighter3D {
           uaRP = -0.6 - 0.7 * rec; faRP = -0.5 + 0.4 * rec;
         }
       } else if (isArjun) {
-        // Arjun's Champion Flurry: blistering 5-hit alternating boxing barrage -> leaping skyward UPPERCUT!
-        if (prog < 0.72) {
+        // Arjun's Gali Boxer Barrage: rapid boxing flurry -> crouch coil -> EXPLOSIVE FLYING PUNCH!
+        if (prog < 0.64) {
           const punchCycle = Math.sin(this.animTime * 46);
           hipDropY = -0.10 + Math.abs(punchCycle) * 0.05;
           chestY = punchCycle * 0.52;
@@ -1625,14 +1893,27 @@ export class Fighter3D {
           thLP = -0.38; shLP = 0.36;
           thRP = 0.32; shRP = 0.22;
           offsetX = this.facing * 0.24;
+        } else if (prog < 0.76) {
+          // Deep coil before the flying Superman punch!
+          const e = this.easePhase((prog - 0.64) / 0.12);
+          hipDropY = -0.22 * e;
+          spineP = 0.28 * e; chestY = -0.48 * e;
+          uaRP = 0.32 * e; faRP = -1.28;
+          uaLP = -0.78; faLP = -1.18;
+          thRP = -0.42 * e; shRP = 0.72 * e;
+          thLP = 0.35 * e; shLP = 0.45 * e;
+          offsetX = -this.facing * 0.22 * e;
         } else {
-          // Soaring finishing uppercut!
-          spineP = -0.22; chestP = -0.18; chestY = 0.65;
-          uaRP = -2.25; faRP = -0.65;
-          uaLP = -0.45; faLP = -1.42;
-          thRP = -0.55; shRP = 0.62;
-          thLP = 0.42; shLP = 0.18;
-          offsetY = 0.18;
+          // Soaring airborne FLYING PUNCH (Superman punch pose)!
+          const e = this.easePhase((prog - 0.76) / 0.24);
+          rotZ = -this.facing * 0.42 * Math.min(1, e * 1.4);
+          spineP = 0.28; chestP = 0.10; chestY = 0.58;
+          uaRP = -1.62; faRP = -0.04; // Right fist rocketing straight forward!
+          uaLP = 0.48; faLP = -0.35;  // Left arm swept back for counter-balance
+          thRP = -0.78; shRP = 0.92;  // Front knee tucked
+          thLP = 0.68; shLP = 0.12;   // Back leg kicked straight behind
+          offsetX = this.facing * 0.46;
+          offsetY = 0.34 * Math.sin(Math.min(1, (prog - 0.76) / 0.24) * Math.PI);
         }
       } else {
         // Souvik's Black Magic Curse: hands skyward chest-arch -> violent downward slam!
@@ -1662,40 +1943,65 @@ export class Fighter3D {
       uaLP = -1.18; faLP = -0.75;
       blendSpeed = 16;
     } else if (this.state === 'walk') {
-      // Real alternating leg stride + knee flexion + hip bob + arm pump!
-      const stride = this.animTime * (9.5 + speedRatio * 2.8);
-      const s = Math.sin(stride);
-      const c = Math.cos(stride);
-      hipDropY = Math.abs(c) * 0.055 - 0.03;
-      spineP = 0.14;
-      chestY = -s * 0.18;
-      headY = s * 0.14;
-      // Alternating legs with natural rear-ward knee bend during swing!
-      thRP = s * 0.52 * speedRatio;
-      shRP = Math.max(0.08, -c * 0.58 + 0.22) * speedRatio;
-      ftRP = -thRP * 0.35;
-      thLP = -s * 0.52 * speedRatio;
-      shLP = Math.max(0.08, c * 0.58 + 0.22) * speedRatio;
-      ftLP = -thLP * 0.35;
-      // Opposite arm swing (Atul steadies his Bhala; Saptak steadies his cricket bat!)
+      // Velocity-synced directional stride (forward stride when advancing, reversed shuffle when retreating!)
+      const moveDir = this.vx === 0 ? 1 : Math.sign(this.vx) * this.facing;
+      const strideMult = this.dashTimer > 0 ? 1.55 : 1.0;
+      this.walkPhase += dt * moveDir * (5.2 + speedRatio * 7.2) * strideMult;
+      const s = Math.sin(this.walkPhase);
+      const c = Math.cos(this.walkPhase);
+      const amp = Math.min(1.25, 0.35 + speedRatio * 0.78);
+      hipDropY = (Math.abs(c) * 0.068 - 0.036) * amp;
+      spineP = (this.dashTimer > 0 ? 0.28 : moveDir > 0 ? 0.16 : -0.06) * Math.min(1, speedRatio);
+      chestY = -s * 0.20 * amp;
+      headY = s * 0.14 * amp;
+      // Alternating legs with crisp rear-ward knee flexion during swing!
+      thRP = s * 0.56 * amp;
+      shRP = Math.max(0.08, -c * 0.62 + 0.26) * amp;
+      ftRP = -thRP * 0.38;
+      thLP = -s * 0.56 * amp;
+      shLP = Math.max(0.08, c * 0.62 + 0.26) * amp;
+      ftLP = -thLP * 0.38;
+      // Weapon-specific moving postures!
       if (isAtul) {
-        uaRP = -0.52 + s * 0.14; faRP = -0.45; haRP = 0.22;
+        uaRP = -0.52 + s * 0.12 * amp; faRP = -0.45; haRP = 0.24;
+        uaLP = -0.52 + s * 0.36 * amp; faLP = -0.82;
       } else if (isSaptak) {
-        uaRP = -0.44 + s * 0.16; faRP = -0.58; haRP = -0.22;
+        uaRP = -0.46 + s * 0.14 * amp; faRP = -0.56; haRP = -0.22;
+        uaLP = -0.56 + s * 0.34 * amp; faLP = -0.84;
+      } else if (isRakshit) {
+        uaRP = -0.78 + s * 0.08 * amp; faRP = -0.42; // Keeps jet spray aimed forward!
+        uaLP = -0.52 + s * 0.38 * amp; faLP = -0.88;
+      } else if (isArjun) {
+        uaRP = -0.86 - s * 0.18 * amp; faRP = -1.42; // Tight moving boxer guard
+        uaLP = -0.92 + s * 0.18 * amp; faLP = -1.46;
       } else {
-        uaRP = -0.48 - s * 0.42 * speedRatio; faRP = -0.82;
+        uaRP = -0.50 - s * 0.42 * amp; faRP = -0.82;
+        uaLP = -0.50 + s * 0.42 * amp; faLP = -0.82;
       }
-      uaLP = -0.48 + s * 0.42 * speedRatio; faLP = -0.82;
-      blendSpeed = 18;
+      blendSpeed = this.dashTimer > 0 ? 24 : 20;
     } else {
-      // Live breathing fighting idle stance!
-      const breath = Math.sin(this.animTime * 3.4);
-      hipDropY = breath * 0.018;
-      chestP = 0.04 + breath * 0.025;
-      uaRP += breath * 0.04;
-      uaLP -= breath * 0.04;
-      rotY = baseYaw + Math.sin(this.animTime * 1.4) * 0.04;
+      // Living fighter idle stance: unique tempo per fighter, breathing chest rise/fall, weight shift & knee flex!
+      const tempo = isArjun ? 4.8 : isAnshu ? 4.4 : isSaptak ? 3.8 : isRakshit ? 3.5 : isAtul ? 3.1 : 2.9;
+      const breath = Math.sin(this.animTime * tempo);
+      const shift = Math.sin(this.animTime * (tempo * 0.5));
+      const bounce = Math.abs(Math.sin(this.animTime * (tempo * 0.8)));
+      hipDropY = breath * 0.02 - bounce * 0.028;
+      offsetX = shift * 0.032;
+      chestP = 0.045 + breath * 0.03;
+      chestY += shift * 0.06;
+      spineR = shift * 0.025;
+      headY -= shift * 0.04;
+      thRP = -0.20 - bounce * 0.06; shRP = 0.28 + bounce * 0.12;
+      thLP = 0.18 - bounce * 0.04; shLP = 0.22 + bounce * 0.09;
+      uaRP += breath * 0.055;
+      uaLP -= breath * 0.055;
+      rotY = baseYaw + shift * 0.055;
     }
+
+    // Secondary follow-through drag on head & torso during sudden stops, landings & hitstun snaps!
+    headP += this.leanAngle * 0.48;
+    headR -= this.leanAngle * 0.22;
+    spineP += this.leanAngle * 0.18;
 
     if (this.landSquashTimer > 0) {
       const sq = this.landSquashStrength;
@@ -1707,11 +2013,33 @@ export class Fighter3D {
       thLP -= sq * 1.0; shLP += sq * 1.6;
     }
 
+    // Smooth continuous hip, yaw pivot & root offsets (eliminates single-frame pops on side swaps & state switches!)
+    const rootLerp = 1 - Math.exp(-18 * dt);
+    const hipLerp = 1 - Math.exp(-16 * dt);
+    this.curHipDropY += (hipDropY - this.curHipDropY) * hipLerp;
+    this.curOffsetX += (offsetX - this.curOffsetX) * rootLerp;
+    this.curOffsetY += (offsetY - this.curOffsetY) * rootLerp;
+    if (this.state === 'heavy' && isAnshu) {
+      this.curRotZ = rotZ;
+    } else {
+      while (this.curRotZ > Math.PI) this.curRotZ -= Math.PI * 2;
+      while (this.curRotZ < -Math.PI) this.curRotZ += Math.PI * 2;
+      this.curRotZ += (rotZ - this.curRotZ) * rootLerp;
+    }
+    if (this.state === 'super' && isSaptak) {
+      this.curYaw = rotY;
+    } else {
+      while (this.curYaw - rotY > Math.PI) this.curYaw -= Math.PI * 2;
+      while (this.curYaw - rotY < -Math.PI) this.curYaw += Math.PI * 2;
+      const yawLerp = 1 - Math.exp(-15 * dt);
+      this.curYaw += (rotY - this.curYaw) * yawLerp;
+    }
+
     // Apply all 16 bone rotations smoothly via model-space rest conversion!
     if (this.glbBones.size > 0) {
       const hips = this.glbBones.get('Hips');
       if (hips) {
-        hips.bone.position.y = hips.restLocalPos.y + (hipDropY * 0.52);
+        hips.bone.position.y = hips.restLocalPos.y + (this.curHipDropY * 0.52);
       }
       this.setBoneTarget('Spine', spineP, spineY, spineR, blendSpeed, dt);
       this.setBoneTarget('Chest', chestP, chestY, chestR, blendSpeed, dt);
@@ -1733,12 +2061,22 @@ export class Fighter3D {
       this.setBoneTarget('Foot_L', ftLP, 0, 0, blendSpeed, dt);
     }
 
-    root.position.set(offsetX, offsetY, 0);
-    root.rotation.set(rotX, rotY, rotZ + this.leanAngle);
+    root.position.set(this.curOffsetX, this.curOffsetY, 0);
+    root.rotation.set(rotX, this.curYaw, this.curRotZ + this.leanAngle);
     root.scale.set(scaleX, scaleY, scaleZ);
 
-    // Animate Souvik's floating 3D purple skull & runes tracking his REAL rigged right hand + spring lag!
-    if (this.glbSkullParts.length > 0 && this.glbModelRef && this.glbHandBone) {
+    // Dim Souvik's hand skull while projectile/super is active, then restore glow
+    if (this.souvikSkullMat && this.souvikSkullLight) {
+      const dimmed = this.state === 'special' || this.state === 'super';
+      const targetEmissive = dimmed ? 0.35 : 1.6 + Math.sin(this.animTime * 5.0) * 0.25;
+      const targetLight = dimmed ? 0.25 : 1.2 + Math.sin(this.animTime * 5.0) * 0.2;
+      this.souvikSkullMat.emissiveIntensity = THREE.MathUtils.damp(this.souvikSkullMat.emissiveIntensity, targetEmissive, 10, dt);
+      this.souvikSkullLight.intensity = THREE.MathUtils.damp(this.souvikSkullLight.intensity, targetLight, 10, dt);
+    }
+
+    // Animate Souvik's floating 3D purple skull & runes only when NOT already bone-parented to Hand_R!
+    const skullAlreadyBoneParented = this.glbSkullParts.length > 0 && this.glbSkullParts[0].obj.parent === this.glbHandBone;
+    if (!skullAlreadyBoneParented && this.glbSkullParts.length > 0 && this.glbModelRef && this.glbHandBone) {
       this.glbModelRef.updateMatrixWorld(true);
       this.glbHandBone.getWorldPosition(this.tmpHandWorld);
       this.glbModelRef.worldToLocal(this.tmpHandWorld);
@@ -2036,6 +2374,16 @@ export class Fighter3D {
     this.stateDuration = mv.startup + mv.active + mv.recovery;
     this.attackHitApplied = false;
     // Per-fighter forward step / snap impulse on Light attack
+    if (this.id === 'atul' && this.glbWeaponTipObj && this.glbWeaponShaftObj && !this.bhalaDebugLogged) {
+      this.bhalaDebugLogged = true;
+      this.glbWeaponShaftObj.updateWorldMatrix(true, false);
+      this.glbWeaponTipObj.updateWorldMatrix(true, false);
+      this.tmpWeaponShaftWorld.copy(this.glbWeaponShaftLocal).applyMatrix4(this.glbWeaponShaftObj.matrixWorld);
+      this.tmpWeaponTipWorld.copy(this.glbWeaponTipLocal).applyMatrix4(this.glbWeaponTipObj.matrixWorld);
+      const bhalaDir = this.tmpWeaponTipWorld.clone().sub(this.tmpWeaponShaftWorld).normalize();
+      const dot = bhalaDir.x * this.facing;
+      console.log(`[Atul Bhala Check] bhalaDir=(${bhalaDir.x.toFixed(2)}, ${bhalaDir.y.toFixed(2)}, ${bhalaDir.z.toFixed(2)}) facing=${this.facing} dot=${dot.toFixed(2)}`);
+    }
     if (this.id === 'atul') {
       this.vx = this.facing * 3.1;
       hooks.audio.playSpearWhoosh();
@@ -2116,6 +2464,40 @@ export class Fighter3D {
     }
   }
 
+  private getBhalaTipWorldPos(out: THREE.Vector3): boolean {
+    if (!this.glbWeaponTipObj) return false;
+    this.glbWeaponTipObj.updateWorldMatrix(true, false);
+    out.copy(this.glbWeaponTipLocal).applyMatrix4(this.glbWeaponTipObj.matrixWorld);
+    return true;
+  }
+
+  private hitsAtulBhalaTip(opponent: Fighter3D, tipRadius = 0.42): boolean {
+    if (!this.getBhalaTipWorldPos(this.tmpWeaponTipWorld)) return false;
+    const oppCx = opponent.x;
+    const oppCy = opponent.y + opponent.meta.scaleHeight * 0.48;
+    const oppHalfW = 0.46;
+    const oppHalfH = 0.98;
+    return (
+      Math.abs(this.tmpWeaponTipWorld.x - oppCx) <= oppHalfW + tipRadius &&
+      Math.abs(this.tmpWeaponTipWorld.y - oppCy) <= oppHalfH + tipRadius
+    );
+  }
+
+  private getWeaponContactWorldPos(out: THREE.Vector3): boolean {
+    if (this.id === 'atul' && this.glbWeaponTipObj) {
+      return this.getBhalaTipWorldPos(out);
+    }
+    const boneName = this.id === 'anshu' ? 'Foot_R' : 'Hand_R';
+    const boneState = this.glbBones.get(boneName);
+    if (!boneState) return false;
+    boneState.bone.updateWorldMatrix(true, false);
+    boneState.bone.getWorldPosition(out);
+    // Extend contact point forward for held weapons (bat / jet spray nozzle)
+    if (this.id === 'saptak') out.x += this.facing * 0.42;
+    else if (this.id === 'rakshit') out.x += this.facing * 0.28;
+    return true;
+  }
+
   private hitsAABB(opponent: Fighter3D, hb: { offsetX: number; offsetY: number; width: number; height: number }): boolean {
     const cx = this.x + this.facing * hb.offsetX;
     const cy = this.y + hb.offsetY;
@@ -2136,10 +2518,13 @@ export class Fighter3D {
 
     if (this.id === 'atul' && inActive) {
       this.vx = this.facing * 11.5;
-      if (!this.attackHitApplied && this.hitsAABB(opponent, mv.hitbox)) {
+      const tipHit = this.glbWeaponTipObj ? this.hitsAtulBhalaTip(opponent, 0.48) : this.hitsAABB(opponent, mv.hitbox);
+      if (!this.attackHitApplied && tipHit) {
         this.attackHitApplied = true;
-        this.applyHit(opponent, hooks, mv.dmg, mv.knockbackX * this.facing, mv.hitstun, true, false, mv.knockbackY, mv.wallBounce, mv.groundBounce, 0);
-        hooks.particles.spawnShockwave(opponent.x, opponent.y + 1.1, 0.4, 0xfb923c, 0.4, 2.2, 0.28);
+        const contactX = this.glbWeaponTipObj ? this.tmpWeaponTipWorld.x : opponent.x;
+        const contactY = this.glbWeaponTipObj ? this.tmpWeaponTipWorld.y : opponent.y + 1.1;
+        this.applyHit(opponent, hooks, mv.dmg, mv.knockbackX * this.facing, mv.hitstun, true, false, mv.knockbackY, mv.wallBounce, mv.groundBounce, 0, contactX, contactY);
+        hooks.particles.spawnShockwave(contactX, contactY, 0.4, 0xfb923c, 0.4, 2.2, 0.28);
       }
     } else if (this.id === 'arjun' && inActive) {
       // Rapid 3-hit flurry burst!
@@ -2173,11 +2558,27 @@ export class Fighter3D {
   }
 
   private spawnProjectileFromCfg(pCfg: NonNullable<Fighter3DMeta['projectile']>, hooks: GameHooks, spawnY: number): void {
+    let sx = this.x + this.facing * 0.75;
+    let sy = spawnY;
+    const isSouvikSkullThrow = this.id === 'souvik' && pCfg.kind === 'skull_orb';
+    if (isSouvikSkullThrow) {
+      if (this.glbHandBone) {
+        this.glbHandBone.updateWorldMatrix(true, false);
+        this.glbHandBone.getWorldPosition(this.tmpHandWorld);
+        sx = this.tmpHandWorld.x + this.facing * 0.18;
+        sy = this.tmpHandWorld.y;
+      }
+      // Hide hand skull while it is thrown through the air!
+      this.souvikSkullThrownTimer = 0.72;
+      for (const part of this.glbSkullParts) part.obj.visible = false;
+      hooks.particles.burst(sx, sy, 0.45, 0xa855f7, 10, 3.8);
+      hooks.particles.spawnShockwave(sx, sy, 0.45, 0xc084fc, 0.25, 1.35, 0.24);
+    }
     hooks.spawnProjectile(
       this.makeProj(
         pCfg.kind,
-        this.x + this.facing * 0.75,
-        spawnY,
+        sx,
+        sy,
         this.facing * pCfg.speed,
         pCfg.vy,
         pCfg.gravity,
@@ -2188,7 +2589,7 @@ export class Fighter3D {
         true,
         false,
         pCfg.color,
-        pCfg.kind === 'anshu_football' || pCfg.kind === 'cricket_bouncer',
+        isSouvikSkullThrow || pCfg.kind === 'anshu_football' || pCfg.kind === 'cricket_bouncer',
         pCfg.slipperyDur,
         false
       )
@@ -2204,29 +2605,48 @@ export class Fighter3D {
       else this.vx -= Math.sign(this.vx) * decel * dt;
     }
     const mv = this.state === 'heavy' ? this.meta.heavy : this.meta.light;
-    const hitStart = this.state === 'grab' ? this.stateDuration * 0.32 : mv.startup;
-    if (!this.attackHitApplied && this.stateTimer >= hitStart) {
-      this.attackHitApplied = true;
-
+    const hitStart = this.state === 'grab' ? this.stateDuration * 0.30 : mv.startup;
+    const hitEnd = this.state === 'grab' ? this.stateDuration * 0.56 : mv.startup + mv.active;
+    // Crisp forward lunge burst right on the startup -> active transition!
+    if (this.isGrounded && this.stateTimer - dt < hitStart && this.stateTimer >= hitStart) {
+      const lunge = this.state === 'heavy' ? 4.4 : this.state === 'light' ? 2.8 : 2.2;
+      this.vx = this.facing * Math.max(Math.abs(this.vx), lunge);
+    }
+    if (!this.attackHitApplied && this.stateTimer >= hitStart && this.stateTimer <= hitEnd) {
       if (this.state === 'grab') {
         if (Math.abs(opponent.x - this.x) < 1.6 && Math.abs(opponent.y - this.y) < 1.2) {
+          this.attackHitApplied = true;
           hooks.audio.playGrab();
           this.applyHit(opponent, hooks, 12, 6.2 * this.facing, 0.38, true, true, 4.4, true, true, 0);
           hooks.onNews(`${this.cfg.shortName} GRABS ${opponent.cfg.shortName} AND THROWS THEM ACROSS ROOM 6!`);
         }
       } else if (this.state === 'light') {
-        if (this.hitsAABB(opponent, mv.hitbox)) {
-          this.applyHit(opponent, hooks, mv.dmg, mv.knockbackX * this.facing, mv.hitstun, false, false, mv.knockbackY, mv.wallBounce, mv.groundBounce, mv.slipperyDur);
+        const hit = this.id === 'atul' && this.glbWeaponTipObj
+          ? this.hitsAtulBhalaTip(opponent, 0.42)
+          : this.hitsAABB(opponent, mv.hitbox);
+        if (hit) {
+          this.attackHitApplied = true;
+          const hasContact = this.getWeaponContactWorldPos(this.tmpWeaponTipWorld);
+          const cx = hasContact ? this.tmpWeaponTipWorld.x : undefined;
+          const cy = hasContact ? this.tmpWeaponTipWorld.y : undefined;
+          this.applyHit(opponent, hooks, mv.dmg, mv.knockbackX * this.facing, mv.hitstun, false, false, mv.knockbackY, mv.wallBounce, mv.groundBounce, mv.slipperyDur, cx, cy);
         }
       } else if (this.state === 'heavy') {
-        if (this.id === 'souvik') {
+        if (this.id === 'souvik' && this.stateTimer - dt < hitStart) {
           hooks.particles.spawnFloorMark(this.x, 0.4, 0x8b5cf6, 1.8);
           hooks.particles.spawnShockwave(this.x, 0.15, 0.4, 0xc084fc, 0.5, 3.0, 0.38);
-        } else if (this.id === 'atul') {
+        } else if (this.id === 'atul' && this.stateTimer - dt < hitStart) {
           hooks.particles.burst(this.x + this.facing * 1.1, 0.1, 0.4, 0xfbbf24, 8, 3.8);
         }
-        if (this.hitsAABB(opponent, mv.hitbox)) {
-          this.applyHit(opponent, hooks, mv.dmg, mv.knockbackX * this.facing, mv.hitstun, true, false, mv.knockbackY, mv.wallBounce, mv.groundBounce, mv.slipperyDur);
+        const hit = this.id === 'atul' && this.glbWeaponTipObj
+          ? this.hitsAtulBhalaTip(opponent, 0.48)
+          : this.hitsAABB(opponent, mv.hitbox);
+        if (hit) {
+          this.attackHitApplied = true;
+          const hasContact = this.getWeaponContactWorldPos(this.tmpWeaponTipWorld);
+          const cx = hasContact ? this.tmpWeaponTipWorld.x : undefined;
+          const cy = hasContact ? this.tmpWeaponTipWorld.y : undefined;
+          this.applyHit(opponent, hooks, mv.dmg, mv.knockbackX * this.facing, mv.hitstun, true, false, mv.knockbackY, mv.wallBounce, mv.groundBounce, mv.slipperyDur, cx, cy);
         }
       }
     }
@@ -2257,7 +2677,27 @@ export class Fighter3D {
   ): Projectile3D {
     let mesh: THREE.Object3D;
     if (type === 'skull_orb') {
-      mesh = this.makeMiniSkullMesh(color, radius);
+      const realSkull = this.glbSkullParts.find((p) => p.obj.name === 'Souvik_Skull');
+      if (realSkull) {
+        const g = new THREE.Group();
+        const clonedSkull = realSkull.obj.clone(true);
+        clonedSkull.visible = true;
+        clonedSkull.position.set(0, 0, 0);
+        clonedSkull.rotation.set(0, this.facing === 1 ? Math.PI * 0.5 : -Math.PI * 0.5, 0);
+        // Normalize cloned skull size so it looks bold & readable flying across the arena
+        const box = new THREE.Box3().setFromObject(clonedSkull);
+        const sz = box.getSize(new THREE.Vector3());
+        const maxDim = Math.max(0.01, sz.x, sz.y, sz.z);
+        clonedSkull.scale.multiplyScalar((radius * 2.15) / maxDim);
+        const halo = new THREE.Mesh(
+          new THREE.SphereGeometry(radius * 1.25, 10, 10),
+          new THREE.MeshBasicMaterial({ color: 0xa855f7, transparent: true, opacity: 0.24, blending: THREE.AdditiveBlending, depthWrite: false })
+        );
+        g.add(clonedSkull, halo);
+        mesh = g;
+      } else {
+        mesh = this.makeMiniSkullMesh(color, radius);
+      }
     } else if (type === 'anshu_football' || type === 'top_bins_rocket') {
       mesh = this.makeFootballMesh(radius, isSuper);
     } else if (type === 'cricket_bouncer' || type === 'helicopter_six') {
@@ -2302,7 +2742,9 @@ export class Fighter3D {
     knockbackY = 0,
     wallBounce = false,
     groundBounce = false,
-    slipperyDur = 0
+    slipperyDur = 0,
+    contactX?: number,
+    contactY?: number
   ): void {
     if (opponent.state === 'ko' || opponent.invincible) return;
     const blocked = !bypassBlock && opponent.state === 'block';
@@ -2325,26 +2767,33 @@ export class Fighter3D {
       opponent.wallBounceReady = wallBounce || isHeavy || bypassBlock;
     }
     opponent.hitWhiteFrames = 2;
+    // Physical impact recoil squash-and-stretch on the struck fighter
+    opponent.landSquashTimer = isHeavy ? 0.16 : 0.10;
+    opponent.landSquashStrength = blocked ? 0.08 : isHeavy ? 0.22 : 0.12;
 
     if (!blocked) {
       opponent.state = 'hitstun';
       opponent.stateTimer = 0;
       opponent.stateDuration = hitstun;
       if (isHeavy) {
+        const isSpecialHit = this.state === 'special';
         hooks.audio.playHeavyHit();
         hooks.audio.playBigHitMeme();
-        hooks.triggerHitStop(0.06);
-        hooks.triggerShake(0.24, 0.16);
+        hooks.triggerHitStop(isSpecialHit ? 0.09 : 0.075);
+        hooks.triggerShake(Math.min(0.32, 0.08 + finalDmg * 0.009), isSpecialHit ? 0.20 : 0.16);
         hooks.onImpactFlash(this.cfg.cssColor, false);
+        // Subtle attacker follow-through recoil for real strike weight
+        this.vx *= 0.45;
       } else {
         hooks.audio.playLightHit();
         hooks.triggerHitStop(0.04);
-        hooks.triggerShake(0.09, 0.08);
+        hooks.triggerShake(Math.min(0.18, 0.05 + finalDmg * 0.006), 0.08);
       }
       const dirX = Math.sign(knockbackX) || this.facing;
-      const impactX = (this.x + opponent.x) * 0.5;
-      hooks.particles.spawnHitEffect(impactX, opponent.y + 1.15, 0.4, this.cfg.color, dirX, isHeavy, false);
-      hooks.physics.spawnImpactDebris(impactX, opponent.y + 1.15, dirX, this.cfg.color, isHeavy ? 6 : 3, isHeavy ? 6.8 : 4.2);
+      const impactX = contactX !== undefined ? contactX : (this.x + opponent.x) * 0.5;
+      const impactY = contactY !== undefined ? contactY : opponent.y + 1.15;
+      hooks.particles.spawnHitEffect(impactX, impactY, 0.4, this.cfg.color, dirX, isHeavy, false);
+      hooks.physics.spawnImpactDebris(impactX, impactY, dirX, this.cfg.color, isHeavy ? 6 : 3, isHeavy ? 6.8 : 4.2);
       this.displayCombo++;
       this.comboWindow = 1.5;
       const moveLabel = bypassBlock ? 'GRAB SLAM!' : this.state === 'special' ? `${this.meta.special.name.toUpperCase()}!` : isHeavy ? `${this.meta.heavy.name.toUpperCase()}!` : `${this.meta.light.name.toUpperCase()}!`;
@@ -2456,7 +2905,7 @@ export class Fighter3D {
         if (Math.random() < 0.65) {
           hooks.particles.spawnShockwave(this.x - this.facing * 0.4, 1.15, 0.4, 0xfb923c, 0.3, 1.5, 0.22);
         }
-        if (this.superPhase === 0 && Math.abs(opponent.x - this.x) < 2.15) {
+        if (this.superPhase === 0 && (this.glbWeaponTipObj ? this.hitsAtulBhalaTip(opponent, 0.55) : Math.abs(opponent.x - this.x) < 2.15)) {
           this.superPhase = 1;
           this.applySuperDmg(opponent, hooks, this.meta.superMove.dmg, 12.2 * this.facing, 5.4);
         }
@@ -2464,21 +2913,43 @@ export class Fighter3D {
         this.vx *= 0.80;
       }
     } else if (this.id === 'arjun') {
-      // GALI BOXER BARRAGE: fast dash in front of rival -> rapid 7-hit jittering flurry -> golden upward launch!
+      // GALI BOXER BARRAGE: fast dash -> 6-hit rapid boxing flurry -> crouch coil -> FLYING PUNCH FINISHER!
       if (this.superPhase === 0 && this.stateTimer >= 0.14) {
         this.superPhase = 1;
         this.x = Math.max(STAGE_MIN_X + 0.5, Math.min(STAGE_MAX_X - 0.5, opponent.x - this.facing * 1.15));
       }
-      const hitTimes = [0.22, 0.36, 0.50, 0.64, 0.78, 0.92, 1.18];
+      // Step back & charge coil before launching the flying punch
+      if (this.superPhase === 1 && this.stateTimer >= 0.90) {
+        this.superPhase = 2;
+        this.vx = -this.facing * 3.2;
+        hooks.particles.spawnShockwave(this.x, this.y + 1.0, 0.45, 0xef4444, 0.25, 1.8, 0.24);
+      }
+      // Airborne flying Superman punch launch!
+      if (this.superPhase === 2 && this.stateTimer >= 1.02) {
+        this.superPhase = 3;
+        this.vx = this.facing * 13.5;
+        this.vy = 6.2;
+        hooks.audio.playJump();
+        hooks.onFloatingTag(this.x, this.y + 2.3, 'FLYING PUNCH!', '#fde047');
+        hooks.particles.spawnShockwave(this.x - this.facing * 0.2, this.y + 1.0, 0.45, 0xfacc15, 0.35, 2.2, 0.28);
+      }
+      if (this.superPhase === 3 && this.stateTimer <= 1.28) {
+        this.gravityScale = 0.55;
+        this.vx = this.facing * 12.2;
+        if (Math.random() < 0.75) {
+          hooks.particles.spawnStreaks(this.x - this.facing * 0.3, this.y + 1.1, 0.42, 0xef4444, -this.facing, 2, 6.5);
+        }
+      }
+      const hitTimes = [0.20, 0.32, 0.44, 0.56, 0.68, 0.80, 1.18];
       if (this.superHitsDone < hitTimes.length && this.stateTimer >= hitTimes[this.superHitsDone]) {
         const isFinal = this.superHitsDone === 6;
         this.superHitsDone++;
-        this.vx = this.facing * (isFinal ? 4.2 : 1.5);
-        if (isFinal && this.isGrounded) this.vy = 7.4;
-        if (Math.abs(opponent.x - this.x) < 2.4) {
-          this.applySuperDmg(opponent, hooks, isFinal ? 17 : 5, (isFinal ? 8.4 : 0.9) * this.facing, isFinal ? 8.8 : 1.4);
+        if (!isFinal) this.vx = this.facing * 1.5;
+        if (Math.abs(opponent.x - this.x) < (isFinal ? 2.85 : 2.4)) {
+          this.applySuperDmg(opponent, hooks, isFinal ? 18 : 4, (isFinal ? 11.2 : 0.9) * this.facing, isFinal ? 6.8 : 1.4);
           if (isFinal) {
-            hooks.particles.spawnShockwave(opponent.x, opponent.y + 1.2, 0.45, 0xfacc15, 0.4, 2.8, 0.34);
+            hooks.particles.spawnHitEffect(opponent.x, opponent.y + 1.25, 0.45, 0xfacc15, this.facing, true, true);
+            hooks.particles.spawnShockwave(opponent.x, opponent.y + 1.2, 0.45, 0xef4444, 0.4, 3.2, 0.36);
           }
         }
       }

@@ -57,18 +57,20 @@ export class Particles3D {
     const starburstTex = this.makeStarburstTexture();
     const softDiscTex = this.makeSoftDiscTexture();
 
-    // 1. Pooled Particles (spheres/puffs + elongated directional spark streaks)
-    const sphereGeo = new THREE.SphereGeometry(0.075, 6, 6);
-    const streakGeo = new THREE.BoxGeometry(0.42, 0.045, 0.045);
+    // 1. Pooled Particles (soft glowing additive discs + elongated directional spark streaks)
+    const sphereGeo = new THREE.PlaneGeometry(0.24, 0.24);
+    const streakGeo = new THREE.BoxGeometry(0.46, 0.036, 0.036);
 
     for (let i = 0; i < POOL_SIZE; i++) {
       const isStreak = i % 2 === 1;
       const mat = new THREE.MeshBasicMaterial({
         color: 0xffffff,
+        map: isStreak ? null : softDiscTex,
         transparent: true,
         opacity: 1,
-        blending: isStreak ? THREE.AdditiveBlending : THREE.NormalBlending,
+        blending: THREE.AdditiveBlending,
         depthWrite: false,
+        side: THREE.DoubleSide,
       });
       const mesh = new THREE.Mesh(isStreak ? streakGeo : sphereGeo, mat);
       mesh.visible = false;

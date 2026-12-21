@@ -1,8 +1,8 @@
 import * as THREE from 'three';
 
 const GRAVITY = 24;
-const STAGE_MIN_X = -6.8;
-const STAGE_MAX_X = 6.8;
+const STAGE_MIN_X = -5.4;
+const STAGE_MAX_X = 5.4;
 const FIGHT_PLANE_Z = 0.4;
 
 interface CustomDebris {
@@ -45,9 +45,16 @@ export class PhysicsWorld {
   }
 
   private initDebrisPool(count: number): void {
-    const geo = new THREE.BoxGeometry(0.1, 0.1, 0.1);
+    // Stretched thin additive spark streaks instead of boxy orange cubes!
+    const geo = new THREE.BoxGeometry(0.28, 0.026, 0.026);
     for (let i = 0; i < count; i++) {
-      const mat = new THREE.MeshStandardMaterial({ color: 0xfacc15, roughness: 0.45, metalness: 0.25 });
+      const mat = new THREE.MeshBasicMaterial({
+        color: 0xfacc15,
+        transparent: true,
+        opacity: 0.95,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      });
       const mesh = new THREE.Mesh(geo, mat);
       mesh.visible = false;
       this.scene.add(mesh);
@@ -66,6 +73,7 @@ export class PhysicsWorld {
     }
   }
 
+
   public setFighterMass(playerNum: 1 | 2, massKg: number): void {
     this.masses.set(playerNum, Math.max(40, massKg));
   }
@@ -80,7 +88,7 @@ export class PhysicsWorld {
   public resolvePairCollision(
     p1: { x: number; y: number; vx: number; vy: number },
     p2: { x: number; y: number; vx: number; vy: number },
-    minSep = 0.96
+    minSep = 0.92
   ): void {
     if (Math.abs(p2.y - p1.y) > 1.35) return;
     const dx = p2.x - p1.x;
@@ -95,14 +103,23 @@ export class PhysicsWorld {
     const inv2 = 1 / m2;
     const invSum = inv1 + inv2;
 
-    // Mass-weighted positional separation
-    p1.x = Math.max(STAGE_MIN_X, Math.min(STAGE_MAX_X, p1.x - sign * overlap * (inv1 / invSum)));
-    p2.x = Math.max(STAGE_MIN_X, Math.min(STAGE_MAX_X, p2.x + sign * overlap * (inv2 / invSum)));
+    // Mass-weighted positional separation with solid corner clamping
+    const next1 = p1.x - sign * overlap * (inv1 / invSum);
+    const next2 = p2.x + sign * overlap * (inv2 / invSum);
+    p1.x = Math.max(STAGE_MIN_X, Math.min(STAGE_MAX_X, next1));
+    p2.x = Math.max(STAGE_MIN_X, Math.min(STAGE_MAX_X, next2));
 
-    // Relative velocity momentum transfer along X
+    // If one fighter is pinned to a wall, push the other fully back so bodies never clip
+    if (p1.x === STAGE_MIN_X || p1.x === STAGE_MAX_X) {
+      p2.x = Math.max(STAGE_MIN_X, Math.min(STAGE_MAX_X, p1.x + sign * minSep));
+    } else if (p2.x === STAGE_MIN_X || p2.x === STAGE_MAX_X) {
+      p1.x = Math.max(STAGE_MIN_X, Math.min(STAGE_MAX_X, p2.x - sign * minSep));
+    }
+
+    // Crisp fighting-game momentum transfer (low restitution so fighters feel grounded, not pinballing)
     const relV = (p2.vx - p1.vx) * sign;
     if (relV < 0) {
-      const restitution = 0.18;
+      const restitution = 0.04;
       const j = (-(1 + restitution) * relV) / invSum;
       p1.vx -= sign * j * inv1;
       p2.vx += sign * j * inv2;
@@ -135,8 +152,10 @@ export class PhysicsWorld {
         y + (Math.random() - 0.5) * 0.22,
         FIGHT_PLANE_Z + (Math.random() - 0.5) * 0.35
       );
-      item.mesh.scale.setScalar(0.75 + Math.random() * 0.65);
-      (item.mesh.material as THREE.MeshStandardMaterial).color.setHex(colorHex);
+      item.mesh.scale.set(0.85 + Math.random() * 0.75, 1, 1);
+      const smat = item.mesh.material as THREE.MeshBasicMaterial;
+      smat.color.setHex(colorHex);
+      smat.opacity = 0.95;
 
       item.vx = dirX * (power * (0.55 + Math.random() * 0.7)) + (Math.random() - 0.5) * 2.2;
       item.vy = 2.4 + Math.random() * (power * 0.65);
@@ -171,11 +190,13 @@ export class PhysicsWorld {
         } else {
           item.vy = 0;
         }
-        item.vx *= 0.82;
-        item.vz *= 0.82;
-        item.rx *= 0.78;
-        item.ry *= 0.78;
-        item.rz *= 0.78;
+        const linDamp = Math.pow(0.18, stepDt * 6);
+        const angDamp = Math.pow(0.12, stepDt * 6);
+        item.vx *= linDamp;
+        item.vz *= linDamp;
+        item.rx *= angDamp;
+        item.ry *= angDamp;
+        item.rz *= angDamp;
       }
 
       // Room wall bounce
@@ -184,14 +205,15 @@ export class PhysicsWorld {
         item.vx = -item.vx * 0.58;
       }
 
-      item.mesh.rotation.x += item.rx * stepDt;
-      item.mesh.rotation.y += item.ry * stepDt;
-      item.mesh.rotation.z += item.rz * stepDt;
+      // Orient spark streak cleanly along its velocity vector!
+      item.mesh.rotation.set(0, 0, Math.atan2(item.vy, item.vx));
 
       // Smooth fade-shrink near end of life
       const t = item.life / item.maxLife;
+      const smat = item.mesh.material as THREE.MeshBasicMaterial;
+      smat.opacity = Math.min(1, t * 1.4);
       if (t < 0.35) {
-        item.mesh.scale.setScalar((t / 0.35) * 0.85);
+        item.mesh.scale.set((t / 0.35) * 1.1, t / 0.35, t / 0.35);
       }
     }
   }

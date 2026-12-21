@@ -33,7 +33,7 @@ export interface RemoteInputPacket {
 }
 
 export type NetPacket =
-  | { kind: 'SELECT_SYNC'; pickIdx: number; ready: boolean; arenaId?: 'room6' | 'geonosis' }
+  | { kind: 'SELECT_SYNC'; pickIdx: number; ready: boolean; arenaId?: 'hell' | 'geonosis' }
   | { kind: 'INPUT'; input: RemoteInputPacket }
   | {
       kind: 'STATE';

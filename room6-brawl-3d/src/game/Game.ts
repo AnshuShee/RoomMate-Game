@@ -114,20 +114,21 @@ export class Game {
   constructor() {
     const canvas = document.getElementById('three-canvas') as HTMLCanvasElement;
     this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     this.renderer.setSize(window.innerWidth, window.innerHeight);
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.34;
+    this.renderer.toneMappingExposure = 0.85;
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color(0x0b0e19);
 
-    // 360° room bounce IBL so fighter skin, cheeks, arms & under-chins are warmly lit (never dark!)
+    // Subtle 360° room bounce IBL (keeps dark outfits & skin tones crisp without muddying colors!)
     const pmrem = new THREE.PMREMGenerator(this.renderer);
     const roomEnv = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
     this.scene.environment = roomEnv;
-    this.scene.environmentIntensity = 0.72;
+    this.scene.environmentIntensity = 0.30;
     pmrem.dispose();
 
     this.camera = new THREE.PerspectiveCamera(48, window.innerWidth / window.innerHeight, 0.1, 180);
@@ -616,18 +617,18 @@ export class Game {
     const arenaSel = document.getElementById('select-arena') as HTMLSelectElement | null;
     try {
       const savedArena = localStorage.getItem('room6brawl_arena');
-      if (savedArena === 'geonosis' || savedArena === 'room6') {
+      if (savedArena === 'geonosis' || savedArena === 'hell') {
         if (arenaSel) arenaSel.value = savedArena;
         if (savedArena === 'geonosis') void this.selectArena('geonosis', false);
       }
     } catch {}
     arenaSel?.addEventListener('change', (e) => {
-      const a = (e.target as HTMLSelectElement).value === 'geonosis' ? 'geonosis' : 'room6';
+      const a: ArenaId = (e.target as HTMLSelectElement).value === 'geonosis' ? 'geonosis' : 'hell';
       void this.selectArena(a, true);
     });
     document.querySelectorAll<HTMLElement>('[data-arena]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        const a: ArenaId = btn.dataset.arena === 'geonosis' ? 'geonosis' : 'room6';
+        const a: ArenaId = btn.dataset.arena === 'geonosis' ? 'geonosis' : 'hell';
         void this.selectArena(a, true);
       });
     });
@@ -744,10 +745,15 @@ export class Game {
     const statusEl = document.getElementById('boot-status');
     const startedAt = performance.now();
 
-    await preloadAllFighters((pct, label) => {
-      if (fillEl) fillEl.style.width = `${pct}%`;
-      if (statusEl) statusEl.textContent = label;
-    });
+    await Promise.all([
+      this.arena.whenReady(),
+      preloadAllFighters((pct, label) => {
+        if (fillEl) fillEl.style.width = `${Math.min(96, pct)}%`;
+        if (statusEl) statusEl.textContent = label;
+      }),
+    ]);
+    if (fillEl) fillEl.style.width = '100%';
+    if (statusEl) statusEl.textContent = 'Hell Arena Ready!';
 
     const elapsed = performance.now() - startedAt;
     const minSplashMs = 1250;
@@ -915,8 +921,8 @@ export class Game {
     const p2Badge = document.getElementById('p2-badge');
     if (p2Badge) p2Badge.textContent = this.mode === 'pvp' || this.mode === 'online' ? 'P2' : this.mode === 'practice' ? 'DUMMY' : 'BOT';
     document.getElementById('round-label')!.textContent = this.mode === 'practice' ? 'PRACTICE' : `ROUND ${this.round}`;
-    const stageName = this.arena.getArena() === 'geonosis' ? 'GEONOSIS COLOSSEUM' : 'ROOM 6';
-    this.setNews(`${p1Cfg.name.toUpperCase()} VS ${p2Cfg.name.toUpperCase()} — LIVE AT ${stageName}!`);
+    const arenaTitle = this.arena.getArena() === 'geonosis' ? 'GEONOSIS ARENA' : 'HELL ARENA';
+    this.setNews(`${p1Cfg.name.toUpperCase()} VS ${p2Cfg.name.toUpperCase()} — LIVE AT ${arenaTitle}!`);
 
     if (this.round === 1) {
       this.phase = 'vs';
@@ -1268,13 +1274,19 @@ export class Game {
     const isSuper = this.p1.state === 'super' || this.p2.state === 'super';
 
     if (!this.cameraCinematicActive) {
-      const targetZ = isSuper ? 5.4 : Math.min(9.4, Math.max(6.2, 5.2 + dist * 0.55));
-      const targetY = isSuper ? 1.8 : 2.2;
+      const isKO = this.phase === 'ko';
+      const targetZ = isSuper
+        ? 5.4
+        : isKO
+        ? Math.min(11.5, Math.max(9.6, 7.6 + dist * 0.72))
+        : Math.min(9.6, Math.max(6.4, 5.4 + dist * 0.58));
+      const targetY = isSuper ? 1.8 : isKO ? 2.45 : 2.2;
       const superAngleOffset = isSuper ? (this.p1.state === 'super' ? -0.9 : 0.9) : 0;
+      const targetCamX = isKO ? midX : midX * 0.65 + superAngleOffset;
 
-      this.camera.position.x += (midX * 0.65 + superAngleOffset - this.camera.position.x) * Math.min(1, dt * 6);
-      this.camera.position.y += (targetY - this.camera.position.y) * Math.min(1, dt * 6);
-      this.camera.position.z += (targetZ - this.camera.position.z) * Math.min(1, dt * 6);
+      this.camera.position.x = THREE.MathUtils.damp(this.camera.position.x, targetCamX, isKO ? 4.5 : 6, dt);
+      this.camera.position.y = THREE.MathUtils.damp(this.camera.position.y, targetY, 6, dt);
+      this.camera.position.z = THREE.MathUtils.damp(this.camera.position.z, targetZ, isKO ? 4.5 : 6, dt);
 
       // Subtle FOV punch on Heavy hits
       if (this.fovPunch > 0.05) {
@@ -1291,7 +1303,7 @@ export class Game {
 
     this.camera.position.x += this.shakeOffset.x;
     this.camera.position.y += this.shakeOffset.y;
-    const lookX = this.phase === 'intro' ? this.camera.position.x : midX * 0.7;
+    const lookX = this.phase === 'intro' ? this.camera.position.x : this.phase === 'ko' ? midX : midX * 0.7;
     this.camera.lookAt(lookX, 1.25, 0.2);
     if (isSuper && this.gfxSetting !== 'low') {
       this.camera.rotation.z = this.p1.state === 'super' ? -0.04 : 0.04;
@@ -1442,7 +1454,7 @@ export class Game {
             this.p2.update(dt, p2In, this.p1, hooks);
 
             // Custom physics: solid mass-weighted fighter pushbox collision + tumbling 3D debris
-            this.physics.resolvePairCollision(this.p1, this.p2, 0.96);
+            this.physics.resolvePairCollision(this.p1, this.p2, 0.92);
             this.physics.step(dt);
 
             for (let i = this.projectiles.length - 1; i >= 0; i--) {

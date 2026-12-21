@@ -37,6 +37,57 @@ export async function preloadAllFighters(
   onProgress?.(100, 'Ready to Brawl!');
 }
 
+function normalizeFighterMaterials(root: THREE.Group): void {
+  root.traverse((obj) => {
+    if (!(obj instanceof THREE.Mesh)) return;
+    const lowerName = obj.name.toLowerCase();
+    const isBhalaOrSpear =
+      lowerName.includes('bhala') || lowerName.includes('spear') || lowerName.includes('shaft');
+    if (isBhalaOrSpear) {
+      obj.visible = true;
+      obj.frustumCulled = false;
+    }
+    if (obj.geometry && !obj.geometry.attributes.normal) {
+      obj.geometry.computeVertexNormals();
+    }
+    const isMetalWeapon =
+      obj.name.includes('Bhala_Blade') ||
+      obj.name.includes('Bhala_Socket') ||
+      lowerName.includes('nozzle') ||
+      lowerName.includes('spray');
+    const isEmissiveProp =
+      obj.name.includes('Skull') || obj.name.includes('Rune');
+    const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+    for (const m of mats) {
+      if (!(m instanceof THREE.MeshStandardMaterial)) continue;
+      m.side = THREE.DoubleSide;
+      if (m.map) {
+        m.map.colorSpace = THREE.SRGBColorSpace;
+        m.map.needsUpdate = true;
+      }
+      if (m.emissiveMap) {
+        m.emissiveMap.colorSpace = THREE.SRGBColorSpace;
+        m.emissiveMap.needsUpdate = true;
+      }
+      m.envMapIntensity = 0.22;
+      if (isMetalWeapon) {
+        m.metalness = Math.max(m.metalness, 0.75);
+        m.roughness = Math.min(m.roughness, 0.34);
+      } else {
+        m.metalness = 0;
+        m.roughness = 0.88;
+        // Remove stray aoMap / normalMap that cause dark side-head blotches
+        m.aoMap = null;
+        m.normalMap = null;
+      }
+      if (!isEmissiveProp) {
+        m.emissiveIntensity = 0;
+      }
+      m.needsUpdate = true;
+    }
+  });
+}
+
 export function loadFighterModel(id: FighterId): Promise<THREE.Group | null> {
   if (!GLB_FIGHTERS.has(id)) return Promise.resolve(null);
   if (glbCache.has(id)) {
@@ -45,9 +96,10 @@ export function loadFighterModel(id: FighterId): Promise<THREE.Group | null> {
   }
   return new Promise((resolve) => {
     gltfLoader.load(
-      `./models/${id}.glb`,
+      `./models/${id}.glb?v=8`,
       (gltf) => {
         const root = gltf.scene;
+        normalizeFighterMaterials(root);
         glbCache.set(id, root);
         resolve(SkeletonUtils.clone(root) as THREE.Group);
       },

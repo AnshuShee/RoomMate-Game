@@ -9,6 +9,10 @@ export class AudioSystem {
   private ctx: AudioContext | null = null;
   private masterGain: GainNode | null = null;
   private noiseBuffer: AudioBuffer | null = null;
+  private readyFightBuffer: AudioBuffer | null = null;
+  private readyFightData: ArrayBuffer | null = null;
+  private readyFightLoading = false;
+  private readyFightEl: HTMLAudioElement | null = null;
   private muted = false;
   private memeEnabled = false;
   private cooldowns = new Map<string, number>();
@@ -66,6 +70,34 @@ export class AudioSystem {
   public unlock(): void {
     if (this.muted) return;
     this.ensureContext();
+    void this.preloadReadyFight();
+  }
+
+  private async preloadReadyFight(): Promise<void> {
+    if (this.readyFightBuffer || this.readyFightLoading) return;
+    this.readyFightLoading = true;
+    try {
+      const url = './audio/freesound_community-ready-fight-37973.mp3';
+      if (!this.readyFightEl) {
+        this.readyFightEl = new Audio(url);
+        this.readyFightEl.preload = 'auto';
+        this.readyFightEl.volume = 0.85;
+      }
+      if (!this.readyFightData) {
+        const res = await fetch(url);
+        if (res.ok) {
+          this.readyFightData = await res.arrayBuffer();
+        }
+      }
+      if (this.readyFightData && this.ctx && !this.readyFightBuffer) {
+        const copy = this.readyFightData.slice(0);
+        this.readyFightBuffer = await this.ctx.decodeAudioData(copy);
+      }
+    } catch {
+      // Fallback synth handles missing/blocked audio silently
+    } finally {
+      this.readyFightLoading = false;
+    }
   }
 
   public setMuted(muted: boolean): void {
@@ -329,7 +361,28 @@ export class AudioSystem {
 
   public playRoundStart(): void {
     const ctx = this.ensureContext();
-    if (!ctx || !this.canPlay('roundStart', 200)) return;
+    if (!ctx || !this.canPlay('roundStart', 600)) return;
+    if (this.readyFightBuffer && this.masterGain) {
+      const src = ctx.createBufferSource();
+      src.buffer = this.readyFightBuffer;
+      const g = ctx.createGain();
+      g.gain.value = 0.95;
+      src.connect(g);
+      g.connect(this.masterGain);
+      src.start(ctx.currentTime);
+      return;
+    }
+    if (this.readyFightEl) {
+      this.readyFightEl.currentTime = 0;
+      this.readyFightEl.play().catch(() => {
+        const t = ctx.currentTime;
+        this.tone(ctx, 'triangle', 330, 330, 0.14, 0.24, t);
+        this.tone(ctx, 'triangle', 440, 440, 0.18, 0.26, t + 0.14);
+      });
+      void this.preloadReadyFight();
+      return;
+    }
+    void this.preloadReadyFight();
     const t = ctx.currentTime;
     this.tone(ctx, 'triangle', 330, 330, 0.14, 0.24, t);
     this.tone(ctx, 'triangle', 440, 440, 0.18, 0.26, t + 0.14);
