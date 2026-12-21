@@ -33,8 +33,16 @@ export interface RemoteInputPacket {
 }
 
 export type NetPacket =
-  | { kind: 'SELECT_SYNC'; pickIdx: number; ready: boolean; arenaId?: 'hell' | 'geonosis' }
+  | {
+      kind: 'SELECT_SYNC';
+      pickIdx: number;
+      ready: boolean;
+      arenaId?: 'hell' | 'geonosis';
+      lighting?: 'daylight' | 'night';
+    }
   | { kind: 'INPUT'; input: RemoteInputPacket }
+  | { kind: 'PING'; ts: number }
+  | { kind: 'PONG'; ts: number }
   | {
       kind: 'STATE';
       p1: FighterSnapshot;
@@ -48,7 +56,7 @@ export type NetPacket =
     }
   | {
       kind: 'EVENT';
-      event: 'HIT' | 'SHAKTI' | 'SUPER_START' | 'KO' | 'ROUND_START' | 'REMATCH';
+      event: 'HIT' | 'SHAKTI' | 'SUPER_START' | 'KO' | 'ROUND_START' | 'REMATCH' | 'REMATCH_REQ';
       payload?: {
         x?: number;
         y?: number;
@@ -69,19 +77,31 @@ const STUN_CONFIG = {
   iceServers: [
     { urls: 'stun:stun.l.google.com:19302' },
     { urls: 'stun:stun1.l.google.com:19302' },
+    { urls: 'stun:stun2.l.google.com:19302' },
   ],
 };
+
+const CONNECT_TIMEOUT_MS = 10000;
+const PING_INTERVAL_MS = 2000;
 
 export class OnlineManager {
   private peer: Peer | null = null;
   private conn: DataConnection | null = null;
+  private connectTimer: number | null = null;
+  private pingTimer: number | null = null;
+  private hostRetries = 0;
+
   public role: 'host' | 'guest' | null = null;
   public roomCode = '';
+  public lastJoinCode = '';
+  public pingMs = 0;
 
   public onStatus: (msg: string, isError?: boolean) => void = () => {};
   public onConnected: (role: 'host' | 'guest') => void = () => {};
   public onDisconnected: () => void = () => {};
   public onPacket: (pkt: NetPacket) => void = () => {};
+  public onPing: (ms: number) => void = () => {};
+  public onCodeChanged: (code: string) => void = () => {};
 
   constructor() {
     window.addEventListener('beforeunload', () => this.destroy());
@@ -92,18 +112,35 @@ export class OnlineManager {
   }
 
   generateCode(): string {
+    // Easy-to-read 4-char uppercase code (excludes confusing O/0, I/1)
     const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-    let code = 'R6';
-    for (let i = 0; i < 3; i++) {
+    let code = '';
+    for (let i = 0; i < 4; i++) {
       code += chars[Math.floor(Math.random() * chars.length)];
     }
     return code;
   }
 
+  getInviteUrl(code = this.roomCode): string {
+    return `${window.location.origin}${window.location.pathname}?room=${encodeURIComponent(code)}`;
+  }
+
+  getWhatsAppUrl(code = this.roomCode): string {
+    const link = this.getInviteUrl(code);
+    const text = `Join my Room 6 Brawl 1v1 match! Room Code: ${code} — ${link}`;
+    return `https://wa.me/?text=${encodeURIComponent(text)}`;
+  }
+
   createRoom(): string {
     this.destroy();
     this.role = 'host';
+    this.hostRetries = 0;
+    return this.openHostPeer();
+  }
+
+  private openHostPeer(): string {
     this.roomCode = this.generateCode();
+    this.onCodeChanged(this.roomCode);
     const peerId = `room6brawl-${this.roomCode}`;
     this.onStatus('Creating room...');
 
@@ -111,7 +148,7 @@ export class OnlineManager {
     this.peer = peer;
 
     peer.on('open', () => {
-      this.onStatus('WAITING FOR OPPONENT...');
+      this.onStatus('Waiting for opponent...');
     });
 
     peer.on('connection', (incoming) => {
@@ -123,25 +160,43 @@ export class OnlineManager {
     });
 
     peer.on('error', (err) => {
-      this.onStatus(`Connection error: ${err.type || 'network'}`, true);
+      if (err.type === 'unavailable-id' && this.hostRetries < 5) {
+        this.hostRetries++;
+        try { peer.destroy(); } catch {}
+        this.openHostPeer();
+        return;
+      }
+      const msg =
+        err.type === 'network'
+          ? 'Network error — check internet connection'
+          : `Connection error: ${err.type || 'network'}`;
+      this.onStatus(msg, true);
     });
 
     return this.roomCode;
   }
 
   joinRoom(rawCode: string): void {
-    const code = rawCode.trim().toUpperCase();
-    if (!/^[A-Z0-9]{5}$/.test(code)) {
-      this.onStatus('Enter a valid 5-character room code.', true);
+    const code = rawCode.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+    if (!/^[A-Z0-9]{4}$/.test(code)) {
+      this.onStatus('Enter a valid 4-character room code.', true);
       return;
     }
     this.destroy();
     this.role = 'guest';
     this.roomCode = code;
+    this.lastJoinCode = code;
     this.onStatus('Connecting...');
 
     const peer = new Peer({ config: STUN_CONFIG });
     this.peer = peer;
+
+    this.connectTimer = window.setTimeout(() => {
+      if (!this.isConnected) {
+        this.onStatus('Connection timed out — tap Retry', true);
+        this.destroyPeerOnly();
+      }
+    }, CONNECT_TIMEOUT_MS);
 
     peer.on('open', () => {
       const conn = peer.connect(`room6brawl-${code}`, { reliable: false });
@@ -149,10 +204,13 @@ export class OnlineManager {
     });
 
     peer.on('error', (err) => {
+      this.clearConnectTimer();
       const msg =
         err.type === 'peer-unavailable'
-          ? 'Room not found / Host offline'
-          : `Connection error: ${err.type || 'network'}`;
+          ? 'Room not found'
+          : err.type === 'network'
+          ? 'Host left / Network unavailable'
+          : `Connection failed (${err.type || 'network'})`;
       this.onStatus(msg, true);
     });
   }
@@ -161,25 +219,76 @@ export class OnlineManager {
     this.conn = conn;
 
     conn.on('open', () => {
+      this.clearConnectTimer();
+      this.startPingLoop();
       this.onStatus('Connected!');
       this.onConnected(role);
     });
 
     conn.on('data', (data) => {
-      if (data && typeof data === 'object' && 'kind' in data) {
-        this.onPacket(data as NetPacket);
+      if (!data || typeof data !== 'object' || !('kind' in data)) return;
+      const pkt = data as NetPacket;
+      if (pkt.kind === 'PING') {
+        this.send({ kind: 'PONG', ts: pkt.ts });
+        return;
       }
+      if (pkt.kind === 'PONG') {
+        this.pingMs = Math.max(1, Math.round(performance.now() - pkt.ts));
+        this.onPing(this.pingMs);
+        return;
+      }
+      this.onPacket(pkt);
     });
 
     conn.on('close', () => {
-      this.onStatus('Opponent disconnected', true);
+      this.stopPingLoop();
+      this.clearConnectTimer();
+      this.onStatus('Host left / Opponent disconnected', true);
       this.onDisconnected();
     });
 
     conn.on('error', () => {
+      this.stopPingLoop();
+      this.clearConnectTimer();
       this.onStatus('Opponent disconnected', true);
       this.onDisconnected();
     });
+  }
+
+  private startPingLoop(): void {
+    this.stopPingLoop();
+    this.pingTimer = window.setInterval(() => {
+      if (this.isConnected) {
+        this.send({ kind: 'PING', ts: performance.now() });
+      }
+    }, PING_INTERVAL_MS);
+  }
+
+  private stopPingLoop(): void {
+    if (this.pingTimer !== null) {
+      window.clearInterval(this.pingTimer);
+      this.pingTimer = null;
+    }
+  }
+
+  private clearConnectTimer(): void {
+    if (this.connectTimer !== null) {
+      window.clearTimeout(this.connectTimer);
+      this.connectTimer = null;
+    }
+  }
+
+  private destroyPeerOnly(): void {
+    this.stopPingLoop();
+    this.clearConnectTimer();
+    if (this.conn) {
+      try { this.conn.close(); } catch {}
+      this.conn = null;
+    }
+    if (this.peer) {
+      try { this.peer.destroy(); } catch {}
+      this.peer = null;
+    }
   }
 
   send(pkt: NetPacket): void {
@@ -189,15 +298,9 @@ export class OnlineManager {
   }
 
   destroy(): void {
-    if (this.conn) {
-      try { this.conn.close(); } catch {}
-      this.conn = null;
-    }
-    if (this.peer) {
-      try { this.peer.destroy(); } catch {}
-      this.peer = null;
-    }
+    this.destroyPeerOnly();
     this.role = null;
     this.roomCode = '';
+    this.pingMs = 0;
   }
 }

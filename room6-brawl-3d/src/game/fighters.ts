@@ -216,8 +216,8 @@ export const FIGHTERS_3D: Record<FighterId, Fighter3DMeta> = {
       hitbox: { offsetX: 1.0, offsetY: 0.7, width: 1.1, height: 0.9 },
     },
     projectile: {
-      kind: 'anshu_football', speed: 10.4, vy: 2.8, gravity: 14, radius: 0.24,
-      bounces: true, color: 0x38bdf8, dmg: 14, knockback: 4.6,
+      kind: 'anshu_football', speed: 11.8, vy: 3.6, gravity: 15.5, radius: 0.25,
+      bounces: true, color: 0x38bdf8, dmg: 14, knockback: 4.9,
     },
     superMove: {
       title: 'CAPTAIN #5 ROCKET SHOT',

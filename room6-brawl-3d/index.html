@@ -103,6 +103,7 @@
         <div class="bottom-right-btns">
           <button id="btn-mute" class="circle-icon-btn" title="Mute (M/N)">🔊</button>
           <button id="btn-pause" class="circle-icon-btn" title="Pause (Esc)">⏸</button>
+          <span id="online-ping-badge" class="hidden" style="position:fixed;top:64px;right:12px;z-index:25;padding:2px 8px;border-radius:999px;background:rgba(15,23,42,0.72);color:#4ade80;font:700 11px/1.4 monospace;border:1px solid rgba(74,222,128,0.35);pointer-events:none;">-- ms</span>
         </div>
       </div>
     </div>
@@ -293,21 +294,27 @@
     <div id="screen-lobby" class="overlay hidden">
       <div class="modal-card glass-panel">
         <h2>ONLINE (ROOM CODE)</h2>
-        <p class="lobby-sub">WebRTC P2P 1v1 • Share a 5-character code</p>
+        <p class="lobby-sub">WebRTC P2P 1v1 • Works across Wi-Fi &amp; 4G/5G</p>
         <div class="lobby-section">
           <button id="btn-create-room" class="btn btn-accent">CREATE ROOM</button>
           <div id="created-room-box" class="room-code-box hidden">
             <span>ROOM CODE:</span>
             <div class="code-copy-row">
-              <strong id="created-room-code">R6X4B</strong>
+              <strong id="created-room-code">X4B9</strong>
               <button id="btn-copy-code" class="btn-small">COPY CODE</button>
+            </div>
+            <div class="code-copy-row" style="margin-top:8px;gap:6px;flex-wrap:wrap;justify-content:center;">
+              <button id="btn-copy-link" class="btn-small">COPY INVITE LINK</button>
+              <a id="btn-whatsapp-share" class="btn-small" target="_blank" rel="noopener noreferrer" style="text-decoration:none;background:#16a34a;color:#fff;border-color:#22c55e;">WHATSAPP</a>
+              <button id="btn-cancel-room" class="btn-small" style="opacity:0.85;">CANCEL</button>
             </div>
           </div>
         </div>
         <div class="lobby-divider">OR JOIN A ROOM</div>
         <div class="lobby-join-row">
-          <input id="input-room-code" type="text" maxlength="5" placeholder="R6X4B" />
+          <input id="input-room-code" type="text" maxlength="4" placeholder="X4B9" />
           <button id="btn-join-room" class="btn btn-primary">JOIN</button>
+          <button id="btn-retry-room" class="btn-small hidden">RETRY</button>
         </div>
         <p id="lobby-join-feedback" class="lobby-feedback">Ready to host or join.</p>
         <button id="btn-lobby-back" class="btn btn-ghost">← BACK</button>

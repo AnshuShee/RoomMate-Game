@@ -1605,6 +1605,31 @@ export class Fighter3D {
       uaLP = -0.45; uaLR = 0.55 * stunLeft;
       thRP = -0.22; shRP = 0.35; thLP = 0.28; shLP = 0.32;
       blendSpeed = 26;
+    } else if (this.state === 'special' && isAnshu) {
+      // Natural athletic football shot: plant foot -> coiled backswing -> whip kick & follow-through!
+      blendSpeed = 22;
+      if (prog < 0.34) {
+        const e = this.easePhase(prog / 0.34);
+        hipDropY = -0.10 * e;
+        spineP = 0.08 * e; chestY = -0.38 * e; headY = 0.26 * e;
+        thLP = -0.28 * e; shLP = 0.24 * e; ftLP = -0.05; // Plant foot firmly forward
+        thRP = 0.72 * e; shRP = 0.88 * e; ftRP = 0.28 * e; // Coiled backswing!
+        uaLP = -0.55 * e; uaLR = 0.55 * e; faLP = -0.45;
+        uaRP = 0.30 * e; uaRR = -0.45 * e; faRP = -0.38;
+        offsetX = -this.facing * 0.12 * e;
+      } else if (prog < 0.72) {
+        const e = this.easePhase((prog - 0.34) / 0.38);
+        offsetX = this.facing * 0.22 * e;
+        spineP = -0.14 * e; chestY = 0.44 * e; headY = -0.22 * e;
+        thLP = -0.16; shLP = 0.20; ftLP = -0.06;
+        thRP = -0.95 * e; shRP = 0.08; ftRP = -0.32 * e; // Full whip follow-through!
+        uaLP = -0.82 * e; uaLR = 0.48 * e; faLP = -0.36;
+        uaRP = 0.36 * e; uaRR = -0.50 * e; faRP = -0.32;
+      } else {
+        const rec = 1 - this.easePhase((prog - 0.72) / 0.28);
+        spineP = -0.10 * rec; chestY = 0.28 * rec;
+        thRP = -0.22 - 0.62 * rec; shRP = 0.26 - 0.16 * rec;
+      }
     } else if (this.state === 'special' && isRakshit) {
       // Rakshit's Pressurized Jet Spray: shooting arm locked straight forward with high-pressure micro-recoil!
       blendSpeed = 24;
@@ -2573,6 +2598,17 @@ export class Fighter3D {
       for (const part of this.glbSkullParts) part.obj.visible = false;
       hooks.particles.burst(sx, sy, 0.45, 0xa855f7, 10, 3.8);
       hooks.particles.spawnShockwave(sx, sy, 0.45, 0xc084fc, 0.25, 1.35, 0.24);
+    } else if (this.id === 'anshu' && pCfg.kind === 'anshu_football') {
+      const foot = this.glbBones.get('Foot_R');
+      if (foot) {
+        foot.bone.updateWorldMatrix(true, false);
+        foot.bone.getWorldPosition(this.tmpHandWorld);
+        sx = this.tmpHandWorld.x + this.facing * 0.22;
+        sy = Math.max(pCfg.radius + 0.04, this.tmpHandWorld.y + 0.08);
+      }
+      this.vx = -this.facing * 1.4; // Natural kick follow-through recoil
+      hooks.particles.burst(sx, Math.max(0.12, sy - 0.1), 0.4, 0xd6d3d1, 8, 3.4);
+      hooks.particles.spawnShockwave(sx, sy, 0.45, 0x38bdf8, 0.2, 1.15, 0.22);
     }
     hooks.spawnProjectile(
       this.makeProj(
@@ -2967,15 +3003,27 @@ export class Fighter3D {
         hooks.spawnProjectile(this.makeProj('helicopter_six', this.x + this.facing * 0.7, 1.15, this.facing * 16.5, 0.6, 0, false, 0.30, this.meta.superMove.dmg, 10.2, false, true, 0xf97316, true, 0, true));
       }
     } else if (this.id === 'anshu') {
-      // CAPTAIN #5 ROCKET SHOT: slow-mo mid-air flip rotation -> oversized blazing blue-aura 3D football blast!
+      // CAPTAIN #5 ROCKET SHOT: coiled backswing hop -> blistering boot strike launching a dipping rocket ball!
       if (this.stateTimer < 0.55) {
         this.gravityScale = 0.35;
         this.vy = Math.max(this.vy, 2.2);
       }
-      if (this.superPhase === 0 && this.stateTimer >= 0.50) {
+      if (this.superPhase === 0 && this.stateTimer >= 0.48) {
         this.superPhase = 1;
-        this.vx = -this.facing * 3.6;
-        hooks.spawnProjectile(this.makeProj('top_bins_rocket', this.x + this.facing * 0.75, 1.0, this.facing * 16.5, 0, 0, false, 0.38, this.meta.superMove.dmg, 9.8, false, true, 0x38bdf8, true, 0, true));
+        this.vx = -this.facing * 4.2;
+        let sx = this.x + this.facing * 0.75;
+        let sy = 1.0;
+        const foot = this.glbBones.get('Foot_R');
+        if (foot) {
+          foot.bone.updateWorldMatrix(true, false);
+          foot.bone.getWorldPosition(this.tmpHandWorld);
+          sx = this.tmpHandWorld.x + this.facing * 0.28;
+          sy = Math.max(0.45, this.tmpHandWorld.y + 0.12);
+        }
+        hooks.audio.playFootballKick();
+        hooks.particles.spawnShockwave(sx, sy, 0.45, 0x38bdf8, 0.35, 2.6, 0.30);
+        hooks.particles.burst(sx, sy, 0.42, 0xe0f2fe, 12, 5.2);
+        hooks.spawnProjectile(this.makeProj('top_bins_rocket', sx, sy, this.facing * 17.5, 1.1, 1.8, false, 0.38, this.meta.superMove.dmg, 10.4, false, true, 0x38bdf8, true, 0, true));
       }
     } else if (this.id === 'rakshit') {
       // 2-HOUR FLUSH TSUNAMI: thick cyan beam traps opponent -> spinning cyan ring vortex ticking HP -> launch across room!

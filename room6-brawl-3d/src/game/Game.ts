@@ -39,6 +39,9 @@ export class Game {
   private prevRemoteInput: RemoteInputPacket = { left: false, right: false, jump: false, crouch: false, light: false, heavy: false, grab: false, super: false };
   private lastSentInputStr = '';
   private netSendTimer = 0;
+  private p1Rematch = false;
+  private p2Rematch = false;
+  private pendingUrlRoom = '';
   private remoteProjMeshes = new Map<number, THREE.Mesh>();
 
   private mode: Mode = 'cpu-normal';
@@ -210,26 +213,55 @@ export class Game {
 
   private bindOnline(): void {
     const fb = document.getElementById('lobby-join-feedback')!;
+    const retryBtn = document.getElementById('btn-retry-room');
+    const pingBadge = document.getElementById('online-ping-badge');
+    const updateShareUi = (code: string) => {
+      document.getElementById('created-room-code')!.textContent = code;
+      const wa = document.getElementById('btn-whatsapp-share') as HTMLAnchorElement | null;
+      if (wa) wa.href = this.online.getWhatsAppUrl(code);
+    };
+
+    this.online.onCodeChanged = (code) => updateShareUi(code);
+    this.online.onPing = (ms) => {
+      if (!pingBadge) return;
+      pingBadge.textContent = `${ms} ms`;
+      pingBadge.style.color = ms < 90 ? '#4ade80' : ms < 180 ? '#facc15' : '#f87171';
+    };
     this.online.onStatus = (msg, isErr) => {
       fb.textContent = msg;
       fb.classList.toggle('err', Boolean(isErr));
+      if (retryBtn) retryBtn.classList.toggle('hidden', !isErr || !this.online.lastJoinCode);
     };
     this.online.onConnected = (role) => {
       this.mode = 'online';
       this.p1Ready = false;
       this.p2Ready = false;
+      this.p1Rematch = false;
+      this.p2Rematch = false;
+      if (retryBtn) retryBtn.classList.add('hidden');
+      if (pingBadge) pingBadge.classList.remove('hidden');
       this.showScreen('select');
       this.refreshSelectUI();
       const myPick = role === 'host' ? this.p1Pick : this.p2Pick;
-      this.online.send({ kind: 'SELECT_SYNC', pickIdx: myPick, ready: false });
+      this.online.send({
+        kind: 'SELECT_SYNC',
+        pickIdx: myPick,
+        ready: false,
+        arenaId: role === 'host' ? this.arena.getArena() : undefined,
+        lighting: role === 'host' ? this.arena.getLightingPreset() : undefined,
+      });
     };
     this.online.onDisconnected = () => {
+      if (pingBadge) pingBadge.classList.add('hidden');
       if (this.screen === 'match' || this.screen === 'select') {
-        this.showBanner('OPPONENT LEFT', 'Connection lost');
+        this.paused = true;
+        this.showBanner('OPPONENT DISCONNECTED', 'Returning to main menu...');
         setTimeout(() => {
+          this.paused = false;
           this.online.destroy();
-          this.showScreen('lobby');
-        }, 1400);
+          this.hideBanner();
+          this.showScreen('title');
+        }, 1800);
       }
     };
     this.online.onPacket = (pkt) => this.handleNetPacket(pkt);
@@ -239,6 +271,11 @@ export class Game {
     if (pkt.kind === 'SELECT_SYNC') {
       if (pkt.arenaId && pkt.arenaId !== this.arena.getArena()) {
         void this.selectArena(pkt.arenaId, false);
+      }
+      if (pkt.lighting && pkt.lighting !== this.arena.getLightingPreset()) {
+        this.arena.setLightingPreset(pkt.lighting);
+        const lightSel = document.getElementById('select-lighting') as HTMLSelectElement | null;
+        if (lightSel) lightSel.value = pkt.lighting;
       }
       if (this.online.role === 'host') {
         this.p2Pick = pkt.pickIdx;
@@ -254,8 +291,8 @@ export class Game {
     } else if (pkt.kind === 'INPUT' && this.online.role === 'host') {
       this.remoteInput = pkt.input;
     } else if (pkt.kind === 'STATE' && this.online.role === 'guest' && this.p1 && this.p2) {
-      this.p1.applyRemoteSnapshot(pkt.p1, 0.04);
-      this.p2.applyRemoteSnapshot(pkt.p2, 0.04);
+      this.p1.applyRemoteSnapshot(pkt.p1, 0.066);
+      this.p2.applyRemoteSnapshot(pkt.p2, 0.066);
       if (pkt.p1.state !== 'super' && pkt.p2.state !== 'super') {
         this.p1.clearFreeze();
         this.p2.clearFreeze();
@@ -268,8 +305,34 @@ export class Game {
       this.p2Wins = pkt.p2Wins;
       this.syncRemoteProjectiles(pkt.projectiles);
       this.syncHUD();
-    } else if (pkt.kind === 'EVENT' && this.online.role === 'guest') {
+    } else if (pkt.kind === 'EVENT') {
       const ev = pkt.payload || {};
+      if (pkt.event === 'REMATCH_REQ') {
+        if (this.online.role === 'host') this.p2Rematch = true;
+        else this.p1Rematch = true;
+        const rematchBtn = document.getElementById('btn-rematch');
+        if (rematchBtn) {
+          rematchBtn.textContent = (this.online.role === 'host' ? this.p1Rematch : this.p2Rematch)
+            ? 'STARTING...'
+            : 'OPPONENT WANTS REMATCH!';
+        }
+        if (this.p1Rematch && this.p2Rematch && this.online.role === 'host') {
+          this.p1Rematch = false;
+          this.p2Rematch = false;
+          this.online.send({ kind: 'EVENT', event: 'REMATCH' });
+          this.startMatch();
+        }
+        return;
+      }
+      if (pkt.event === 'REMATCH') {
+        this.p1Rematch = false;
+        this.p2Rematch = false;
+        const rematchBtn = document.getElementById('btn-rematch');
+        if (rematchBtn) rematchBtn.textContent = 'Rematch';
+        this.startMatch();
+        return;
+      }
+      if (this.online.role !== 'guest') return;
       if (pkt.event === 'HIT' && ev.x !== undefined && ev.y !== undefined && ev.text) {
         this.spawnFloatingTag(ev.x, ev.y, ev.text, ev.color || '#fde047');
         if (ev.playerNum && ev.combo && ev.combo >= 2 && ev.moveName) {
@@ -294,8 +357,6 @@ export class Game {
       } else if (pkt.event === 'ROUND_START') {
         this.round = ev.round || this.round;
         this.startRound();
-      } else if (pkt.event === 'REMATCH') {
-        this.startMatch();
       }
     }
   }
@@ -509,7 +570,15 @@ export class Game {
     document.getElementById('btn-create-room')!.addEventListener('click', () => {
       const code = this.online.createRoom();
       document.getElementById('created-room-code')!.textContent = code;
+      const wa = document.getElementById('btn-whatsapp-share') as HTMLAnchorElement | null;
+      if (wa) wa.href = this.online.getWhatsAppUrl(code);
       document.getElementById('created-room-box')!.classList.remove('hidden');
+    });
+    document.getElementById('btn-cancel-room')?.addEventListener('click', () => {
+      this.online.destroy();
+      document.getElementById('created-room-box')!.classList.add('hidden');
+      document.getElementById('lobby-join-feedback')!.textContent = 'Ready to host or join.';
+      document.getElementById('lobby-join-feedback')!.classList.remove('err');
     });
     document.getElementById('btn-copy-code')!.addEventListener('click', () => {
       const code = document.getElementById('created-room-code')!.textContent || '';
@@ -518,12 +587,23 @@ export class Game {
       btn.textContent = 'COPIED!';
       setTimeout(() => (btn.textContent = 'COPY CODE'), 1200);
     });
+    document.getElementById('btn-copy-link')?.addEventListener('click', () => {
+      const code = document.getElementById('created-room-code')!.textContent || '';
+      navigator.clipboard?.writeText(this.online.getInviteUrl(code)).catch(() => {});
+      const btn = document.getElementById('btn-copy-link')!;
+      btn.textContent = 'LINK COPIED!';
+      setTimeout(() => (btn.textContent = 'COPY INVITE LINK'), 1400);
+    });
     const roomInput = document.getElementById('input-room-code') as HTMLInputElement;
     roomInput.addEventListener('input', () => {
-      roomInput.value = roomInput.value.toUpperCase().replace(/[^A-Z0-9]/g, '');
+      roomInput.value = roomInput.value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 4);
     });
     document.getElementById('btn-join-room')!.addEventListener('click', () => {
       this.online.joinRoom(roomInput.value);
+    });
+    document.getElementById('btn-retry-room')?.addEventListener('click', () => {
+      const code = roomInput.value || this.online.lastJoinCode;
+      if (code) this.online.joinRoom(code);
     });
 
     document.getElementById('btn-select-back')!.addEventListener('click', () => {
@@ -562,8 +642,21 @@ export class Game {
       this.startCurrentMatch();
     });
     document.getElementById('btn-rematch')!.addEventListener('click', () => {
-      if (this.mode === 'online' && this.online.role === 'host') {
-        this.online.send({ kind: 'EVENT', event: 'REMATCH' });
+      if (this.mode === 'online') {
+        if (this.online.role === 'host') this.p1Rematch = true;
+        else this.p2Rematch = true;
+        this.online.send({ kind: 'EVENT', event: 'REMATCH_REQ' });
+        const rematchBtn = document.getElementById('btn-rematch')!;
+        if (this.p1Rematch && this.p2Rematch) {
+          this.p1Rematch = false;
+          this.p2Rematch = false;
+          if (this.online.role === 'host') this.online.send({ kind: 'EVENT', event: 'REMATCH' });
+          rematchBtn.textContent = 'Rematch';
+          this.startMatch();
+        } else {
+          rematchBtn.textContent = 'Waiting for opponent...';
+        }
+        return;
       }
       this.startMatch();
     });
@@ -645,6 +738,15 @@ export class Game {
       lightSel.addEventListener('change', (e) => {
         const preset = (e.target as HTMLSelectElement).value === 'night' ? 'night' : 'daylight';
         this.arena.setLightingPreset(preset);
+        if (this.mode === 'online' && this.online.role === 'host') {
+          this.online.send({
+            kind: 'SELECT_SYNC',
+            pickIdx: this.p1Pick,
+            ready: this.p1Ready,
+            arenaId: this.arena.getArena(),
+            lighting: preset,
+          });
+        }
         try {
           localStorage.setItem('room6brawl_lighting', preset);
         } catch {}
@@ -725,8 +827,16 @@ export class Game {
         localStorage.setItem('room6brawl_accepted_v1', 'true');
       } catch {}
       discModal?.classList.add('hidden');
-      this.showScreen('title');
-      gsap.fromTo('.title-card', { y: 20, opacity: 0 }, { y: 0, opacity: 1, duration: 0.3, ease: 'power2.out', overwrite: 'auto' });
+      if (this.pendingUrlRoom) {
+        const roomInput = document.getElementById('input-room-code') as HTMLInputElement | null;
+        if (roomInput) roomInput.value = this.pendingUrlRoom;
+        this.showScreen('lobby');
+        this.online.joinRoom(this.pendingUrlRoom);
+        this.pendingUrlRoom = '';
+      } else {
+        this.showScreen('title');
+        gsap.fromTo('.title-card', { y: 20, opacity: 0 }, { y: 0, opacity: 1, duration: 0.3, ease: 'power2.out', overwrite: 'auto' });
+      }
     });
 
     document.getElementById('btn-disclaimer-legal')?.addEventListener('click', () => openLegal('privacy'));
@@ -775,9 +885,23 @@ export class Game {
       accepted = localStorage.getItem('room6brawl_accepted_v1') === 'true';
     } catch {}
 
+    // Check for ?room=XXXX invite link to auto-open lobby & connect!
+    const urlRoom = new URLSearchParams(window.location.search).get('room')?.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+    if (urlRoom && /^[A-Z0-9]{4}$/.test(urlRoom)) {
+      this.pendingUrlRoom = urlRoom;
+    }
+
     if (accepted) {
-      this.showScreen('title');
-      gsap.fromTo('.title-card', { y: 18, opacity: 0 }, { y: 0, opacity: 1, duration: 0.3, ease: 'power2.out', overwrite: 'auto' });
+      if (this.pendingUrlRoom) {
+        const roomInput = document.getElementById('input-room-code') as HTMLInputElement | null;
+        if (roomInput) roomInput.value = this.pendingUrlRoom;
+        this.showScreen('lobby');
+        this.online.joinRoom(this.pendingUrlRoom);
+        this.pendingUrlRoom = '';
+      } else {
+        this.showScreen('title');
+        gsap.fromTo('.title-card', { y: 18, opacity: 0 }, { y: 0, opacity: 1, duration: 0.3, ease: 'power2.out', overwrite: 'auto' });
+      }
     } else {
       document.getElementById('modal-disclaimer')?.classList.remove('hidden');
       gsap.fromTo('.disclaimer-card', { scale: 0.92, opacity: 0 }, { scale: 1, opacity: 1, duration: 0.3, ease: 'back.out(1.4)', overwrite: 'auto' });
@@ -1462,14 +1586,26 @@ export class Game {
               p.mesh.position.x += p.vx * dt;
               p.vy -= p.gravity * dt;
               p.mesh.position.y += p.vy * dt;
+              // Natural aerodynamic drag on football shots
+              if (p.type === 'anshu_football') {
+                p.vx *= Math.pow(0.92, dt);
+              }
               if (p.spin) {
-                p.mesh.rotation.z -= Math.sign(p.vx || 1) * dt * (p.isSuper ? 18 : 11);
-                p.mesh.rotation.x += dt * 5;
+                // Physics-matched rolling spin (omega = v / r) so balls rotate naturally with speed!
+                const omega = Math.abs(p.vx) / Math.max(0.12, p.radius);
+                p.mesh.rotation.z -= Math.sign(p.vx || 1) * omega * dt * 0.55;
+                p.mesh.rotation.x += dt * (p.isSuper ? 6.5 : 3.2);
               }
               if (p.bounces && p.mesh.position.y <= p.radius) {
                 p.mesh.position.y = p.radius;
-                p.vy = Math.abs(p.vy) * 0.72;
-                this.particles.burst(p.mesh.position.x, 0.08, 0.4, 0xd6d3d1, 4, 2.2);
+                p.vy = Math.abs(p.vy) * 0.68;
+                p.vx *= 0.94; // Realistic turf friction on each bounce
+                p.mesh.scale.set(1.18, 0.82, 1.18); // Subtle bounce squash!
+                this.particles.burst(p.mesh.position.x, 0.08, 0.4, 0xd6d3d1, 5, 2.4);
+              } else if (p.bounces && (Math.abs(p.mesh.scale.x - 1) > 0.01)) {
+                p.mesh.scale.x = THREE.MathUtils.damp(p.mesh.scale.x, 1, 18, dt);
+                p.mesh.scale.y = THREE.MathUtils.damp(p.mesh.scale.y, 1, 18, dt);
+                p.mesh.scale.z = THREE.MathUtils.damp(p.mesh.scale.z, 1, 18, dt);
               }
               if (this.gfxSetting !== 'low' && Math.random() < (p.isSuper ? 0.85 : 0.45)) {
                 this.particles.spawnStreaks(
@@ -1506,10 +1642,10 @@ export class Game {
               }
             }
             this.syncHUD();
-            // Host (P1) broadcasts compact state snapshots at ~25Hz
+            // Host (P1) broadcasts compact state correction snapshots at ~15Hz (inputs/events fire immediately!)
             if (this.mode === 'online' && this.online.role === 'host') {
               this.netSendTimer += dt;
-              if (this.netSendTimer >= 0.04) {
+              if (this.netSendTimer >= 0.066) {
                 this.netSendTimer = 0;
                 this.online.send({
                   kind: 'STATE',
