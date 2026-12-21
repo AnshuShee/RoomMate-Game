@@ -911,43 +911,26 @@ export class Game {
       });
     }
 
-    let accepted = false;
-    try {
-      accepted = localStorage.getItem('room6brawl_accepted_v1') === 'true';
-    } catch {}
-
-    // Check for ?room=XXXX invite link to auto-open lobby & connect!
+    // Check for ?room=XXXX invite link to auto-open lobby & connect after accepting notice!
     const urlRoom = new URLSearchParams(window.location.search).get('room')?.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
     if (urlRoom && /^[A-Z0-9]{4}$/.test(urlRoom)) {
       this.pendingUrlRoom = urlRoom;
     }
 
-    if (accepted) {
-      if (this.pendingUrlRoom) {
-        const roomInput = document.getElementById('input-room-code') as HTMLInputElement | null;
-        if (roomInput) roomInput.value = this.pendingUrlRoom;
-        this.showScreen('lobby');
-        this.online.joinRoom(this.pendingUrlRoom);
-        this.pendingUrlRoom = '';
-      } else {
-        this.showScreen('title');
-        gsap.fromTo('.title-card', { y: 18, opacity: 0 }, { y: 0, opacity: 1, duration: 0.3, ease: 'power2.out', overwrite: 'auto' });
-      }
-    } else {
-      const okBtn = document.getElementById('btn-disclaimer-accept') as HTMLButtonElement | null;
-      if (okBtn) {
-        okBtn.disabled = true;
-        okBtn.style.opacity = '0.5';
-        okBtn.style.cursor = 'not-allowed';
-        window.setTimeout(() => {
-          okBtn.disabled = false;
-          okBtn.style.opacity = '1';
-          okBtn.style.cursor = 'pointer';
-        }, 1200);
-      }
-      document.getElementById('modal-disclaimer')?.classList.remove('hidden');
-      gsap.fromTo('.disclaimer-card', { scale: 0.94, opacity: 0, y: 14 }, { scale: 1, opacity: 1, y: 0, duration: 0.3, ease: 'back.out(1.4)', overwrite: 'auto' });
+    // Always show the Entertainment Disclaimer gate on every page load so players must click OK first
+    const okBtn = document.getElementById('btn-disclaimer-accept') as HTMLButtonElement | null;
+    if (okBtn) {
+      okBtn.disabled = true;
+      okBtn.style.opacity = '0.5';
+      okBtn.style.cursor = 'not-allowed';
+      window.setTimeout(() => {
+        okBtn.disabled = false;
+        okBtn.style.opacity = '1';
+        okBtn.style.cursor = 'pointer';
+      }, 1200);
     }
+    document.getElementById('modal-disclaimer')?.classList.remove('hidden');
+    gsap.fromTo('.disclaimer-card', { scale: 0.94, opacity: 0, y: 14 }, { scale: 1, opacity: 1, y: 0, duration: 0.3, ease: 'back.out(1.4)', overwrite: 'auto' });
   }
 
   private killAllTweens(): void {

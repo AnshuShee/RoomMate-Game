@@ -16,7 +16,8 @@ export interface FighterCutoutSet {
 
 const realPortraitCache = new Map<FighterId, string | null>();
 const cutoutCache = new Map<FighterId, FighterCutoutSet>();
-const glbCache = new Map<FighterId, THREE.Group | null>();
+const glbCache = new Map<FighterId, THREE.Group>();
+const glbInFlight = new Map<FighterId, Promise<THREE.Group | null>>();
 const gltfLoader = new GLTFLoader();
 
 // Fighters that have a real 3D GLB model inside public/models/<id>.glb (ALL 6/6 ROOMMATES COMPLETE!)
@@ -90,25 +91,59 @@ function normalizeFighterMaterials(root: THREE.Group): void {
 
 export function loadFighterModel(id: FighterId): Promise<THREE.Group | null> {
   if (!GLB_FIGHTERS.has(id)) return Promise.resolve(null);
-  if (glbCache.has(id)) {
-    const cached = glbCache.get(id);
-    return Promise.resolve(cached ? (SkeletonUtils.clone(cached) as THREE.Group) : null);
+  const cached = glbCache.get(id);
+  if (cached) {
+    try {
+      return Promise.resolve(SkeletonUtils.clone(cached) as THREE.Group);
+    } catch (err) {
+      console.warn(`[AssetLoader] SkeletonUtils.clone failed for ${id}, reloading:`, err);
+      glbCache.delete(id);
+    }
   }
-  return new Promise((resolve) => {
-    gltfLoader.load(
-      `./models/${id}.glb?v=8`,
-      (gltf) => {
-        const root = gltf.scene;
-        normalizeFighterMaterials(root);
-        glbCache.set(id, root);
-        resolve(SkeletonUtils.clone(root) as THREE.Group);
-      },
-      undefined,
-      () => {
-        glbCache.set(id, null);
-        resolve(null);
-      }
-    );
+  const existing = glbInFlight.get(id);
+  if (existing) {
+    return existing.then((root) => (root ? (SkeletonUtils.clone(root) as THREE.Group) : null));
+  }
+
+  const fetchWithRetry = (attempt: number): Promise<THREE.Group | null> =>
+    new Promise((resolve) => {
+      const url = attempt === 0 ? `./models/${id}.glb?v=9` : `./models/${id}.glb?v=9&r=${attempt}`;
+      gltfLoader.load(
+        url,
+        (gltf) => {
+          const root = gltf.scene;
+          normalizeFighterMaterials(root);
+          glbCache.set(id, root);
+          resolve(root);
+        },
+        undefined,
+        (err) => {
+          console.warn(`[AssetLoader] Failed to load ${url} (attempt ${attempt + 1}):`, err);
+          if (attempt < 2) {
+            window.setTimeout(() => {
+              fetchWithRetry(attempt + 1).then(resolve);
+            }, 500 * (attempt + 1));
+          } else {
+            // Never permanently cache null so subsequent matches can recover!
+            resolve(null);
+          }
+        }
+      );
+    });
+
+  const promise = fetchWithRetry(0).finally(() => {
+    glbInFlight.delete(id);
+  });
+  glbInFlight.set(id, promise);
+
+  return promise.then((root) => {
+    if (!root) return null;
+    try {
+      return SkeletonUtils.clone(root) as THREE.Group;
+    } catch (err) {
+      console.warn(`[AssetLoader] Clone failed for ${id}:`, err);
+      return null;
+    }
   });
 }
 
