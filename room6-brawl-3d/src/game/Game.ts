@@ -805,15 +805,19 @@ export class Game {
 
     const openLegal = (sec?: string) => {
       if (!legalModal) return;
+      legalModal.style.zIndex = '100';
       legalModal.classList.remove('hidden');
-      gsap.fromTo('.legal-card', { y: 18, opacity: 0 }, { y: 0, opacity: 1, duration: 0.24, ease: 'power2.out', overwrite: 'auto' });
+      gsap.fromTo('.legal-card', { y: 14, opacity: 0 }, { y: 0, opacity: 1, duration: 0.25, ease: 'power2.out', overwrite: 'auto' });
       if (sec) {
         const target = document.getElementById(`legal-sec-${sec}`);
         target?.scrollIntoView({ behavior: 'smooth', block: 'start' });
       }
     };
 
-    document.getElementById('btn-disclaimer-accept')?.addEventListener('click', () => {
+    const okBtn = document.getElementById('btn-disclaimer-accept') as HTMLButtonElement | null;
+    const acceptDisclaimer = () => {
+      if (!discModal || discModal.classList.contains('hidden')) return;
+      if (okBtn?.disabled) return;
       if (muteStartEl?.checked) {
         this.audio.setMuted(true);
         const muteCb = document.getElementById('toggle-mute') as HTMLInputElement | null;
@@ -826,16 +830,43 @@ export class Game {
       try {
         localStorage.setItem('room6brawl_accepted_v1', 'true');
       } catch {}
-      discModal?.classList.add('hidden');
-      if (this.pendingUrlRoom) {
-        const roomInput = document.getElementById('input-room-code') as HTMLInputElement | null;
-        if (roomInput) roomInput.value = this.pendingUrlRoom;
-        this.showScreen('lobby');
-        this.online.joinRoom(this.pendingUrlRoom);
-        this.pendingUrlRoom = '';
-      } else {
-        this.showScreen('title');
-        gsap.fromTo('.title-card', { y: 20, opacity: 0 }, { y: 0, opacity: 1, duration: 0.3, ease: 'power2.out', overwrite: 'auto' });
+      gsap.to('.disclaimer-card', {
+        y: -10,
+        opacity: 0,
+        duration: 0.3,
+        ease: 'power2.in',
+        onComplete: () => {
+          discModal.classList.add('hidden');
+          gsap.set('.disclaimer-card', { clearProps: 'transform,opacity' });
+          if (this.pendingUrlRoom) {
+            const roomInput = document.getElementById('input-room-code') as HTMLInputElement | null;
+            if (roomInput) roomInput.value = this.pendingUrlRoom;
+            this.showScreen('lobby');
+            this.online.joinRoom(this.pendingUrlRoom);
+            this.pendingUrlRoom = '';
+          } else {
+            this.showScreen('title');
+            gsap.fromTo('.title-card', { y: 14, opacity: 0 }, { y: 0, opacity: 1, duration: 0.28, ease: 'power2.out', overwrite: 'auto' });
+          }
+        },
+      });
+    };
+
+    okBtn?.addEventListener('click', acceptDisclaimer);
+    window.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && legalModal && !legalModal.classList.contains('hidden')) {
+        legalModal.classList.add('hidden');
+        return;
+      }
+      if (
+        (e.key === 'Enter' || e.key === ' ') &&
+        discModal &&
+        !discModal.classList.contains('hidden') &&
+        (!legalModal || legalModal.classList.contains('hidden')) &&
+        !okBtn?.disabled
+      ) {
+        e.preventDefault();
+        acceptDisclaimer();
       }
     });
 
@@ -903,8 +934,19 @@ export class Game {
         gsap.fromTo('.title-card', { y: 18, opacity: 0 }, { y: 0, opacity: 1, duration: 0.3, ease: 'power2.out', overwrite: 'auto' });
       }
     } else {
+      const okBtn = document.getElementById('btn-disclaimer-accept') as HTMLButtonElement | null;
+      if (okBtn) {
+        okBtn.disabled = true;
+        okBtn.style.opacity = '0.5';
+        okBtn.style.cursor = 'not-allowed';
+        window.setTimeout(() => {
+          okBtn.disabled = false;
+          okBtn.style.opacity = '1';
+          okBtn.style.cursor = 'pointer';
+        }, 1200);
+      }
       document.getElementById('modal-disclaimer')?.classList.remove('hidden');
-      gsap.fromTo('.disclaimer-card', { scale: 0.92, opacity: 0 }, { scale: 1, opacity: 1, duration: 0.3, ease: 'back.out(1.4)', overwrite: 'auto' });
+      gsap.fromTo('.disclaimer-card', { scale: 0.94, opacity: 0, y: 14 }, { scale: 1, opacity: 1, y: 0, duration: 0.3, ease: 'back.out(1.4)', overwrite: 'auto' });
     }
   }
 
@@ -1058,6 +1100,13 @@ export class Game {
       document.getElementById('vs-p2-name')!.textContent = p2Cfg.name.toUpperCase();
       document.getElementById('vs-left')!.style.borderColor = p1Cfg.cssColor;
       document.getElementById('vs-right')!.style.borderColor = p2Cfg.cssColor;
+      const vsLines = [
+        'For Entertainment Purposes Only — Leave the Beef in the Arena.',
+        'Fictional Hostel Parody • No Real Roommates Were Harmed.',
+        'Friendly Arcade Brawler • All Moves & Powers Are Pure Comedy.',
+      ];
+      const vsLineEl = document.getElementById('vs-disclaimer-line');
+      if (vsLineEl) vsLineEl.textContent = vsLines[Math.floor(Math.random() * vsLines.length)];
       document.getElementById('vs-banner')!.classList.remove('hidden');
 
       const vsTl = gsap.timeline();

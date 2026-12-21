@@ -119,6 +119,7 @@
         <img id="vs-p2-img" class="vs-portrait" alt="P2" />
         <div id="vs-p2-name" class="vs-fighter-name">ATUL</div>
       </div>
+      <div id="vs-disclaimer-line" style="position:absolute;bottom:14px;left:50%;transform:translateX(-50%);z-index:10;font:600 11px/1.3 sans-serif;letter-spacing:0.12em;text-transform:uppercase;color:rgba(226,232,240,0.68);text-shadow:0 1px 4px rgba(0,0,0,0.85);text-align:center;width:92%;pointer-events:none;">For Entertainment Purposes Only — Leave the Beef in the Arena.</div>
     </div>
 
     <!-- SPLASH / BOOT SCREEN -->
@@ -131,24 +132,29 @@
           <div id="boot-progress-fill" class="boot-progress-fill"></div>
         </div>
         <div id="boot-status" class="boot-status">Initializing 3D Arena...</div>
+        <p style="margin-top:14px;max-width:460px;margin-left:auto;margin-right:auto;font:400 12px/1.45 sans-serif;color:rgba(203,213,225,0.62);text-align:center;">
+          This game is a lighthearted parody created solely for entertainment purposes. All actions, dialogue, and abilities are purely fictional.
+        </p>
       </div>
     </div>
 
     <!-- FIRST-VISIT ENTERTAINMENT & PARODY DISCLAIMER GATE -->
-    <div id="modal-disclaimer" class="overlay legal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="disc-title">
-      <div class="modal-card glass-panel disclaimer-card">
+    <div id="modal-disclaimer" class="overlay legal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="disc-title" style="background:rgba(11,13,18,0.94);backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);z-index:90;">
+      <div class="modal-card glass-panel disclaimer-card" style="text-align:center;max-width:480px;">
         <div class="badge-top">ENTERTAINMENT &amp; PARODY NOTICE</div>
-        <h2 id="disc-title">BEFORE YOU BRAWL</h2>
+        <h2 id="disc-title" style="letter-spacing:0.04em;">ROOM 6 BRAWL — NOTICE</h2>
         <p class="disclaimer-body">
-          <strong>Room 6 Brawl</strong> is strictly a fan-made comedy game created for fun and friendly entertainment among friends and roommates. All fighting moves, exaggerated “Shakti” powers, visuals, and sound effects are purely fictional parody — with <strong>no real-world violence, harassment, or harm intended</strong>.
+          This game is a fan-made, non-commercial 3D arcade fighting game created purely for fun, comedy, and friendly entertainment among friends. All characters, exaggerated fighting moves, fictional 'Shakti' abilities, and meme sound effects are lighthearted parody. No real-world violence, harassment, or harm is intended.
         </p>
-        <label class="disclaimer-mute-row">
+        <label class="disclaimer-mute-row" style="justify-content:center;">
           <input type="checkbox" id="disc-mute-start" />
           <span>Mute Audio on Start</span>
         </label>
-        <div class="modal-actions">
-          <button id="btn-disclaimer-accept" class="btn btn-accent">I Understand &amp; Play</button>
-          <button id="btn-disclaimer-legal" class="btn btn-ghost">Privacy &amp; Legal Details</button>
+        <div style="margin:6px 0 12px;">
+          <button id="btn-disclaimer-legal" type="button" style="background:none;border:none;color:rgba(148,163,184,0.85);font:500 12px/1.3 sans-serif;text-decoration:underline;cursor:pointer;padding:4px 8px;">Privacy &amp; Policy</button>
+        </div>
+        <div class="modal-actions" style="justify-content:center;">
+          <button id="btn-disclaimer-accept" class="btn btn-accent" style="min-height:44px;min-width:160px;font-weight:800;letter-spacing:0.08em;font-size:15px;">OK</button>
         </div>
       </div>
     </div>
@@ -157,26 +163,25 @@
     <div id="modal-legal" class="overlay legal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="legal-title">
       <div class="modal-card glass-panel legal-card">
         <div class="legal-header">
-          <h2 id="legal-title">PRIVACY, DISCLAIMER &amp; CREDITS</h2>
-          <button id="btn-legal-close" class="btn-small" aria-label="Close">✕ Close</button>
+          <h2 id="legal-title">PRIVACY, TERMS &amp; CREDITS</h2>
+          <button id="btn-legal-close" class="btn-small" aria-label="Close">✕</button>
         </div>
         <div class="legal-scroll">
           <section id="legal-sec-privacy">
-            <h3>Privacy &amp; Policy</h3>
+            <h3>Notice &amp; Privacy Policy</h3>
+            <p>Room 6 Brawl is an independent, fan-made browser game created by Anshu Shee for entertainment purposes only. It requires no account, collects no personal data, and stores only basic local preferences in your browser. Online 1v1 matches run directly peer-to-peer via temporary room codes (PeerJS) and are not recorded or logged. Any third-party audio snippets or meme references are used strictly for non-commercial parody.</p>
             <ul>
-              <li><strong>No Account Required:</strong> No login, passwords, emails, or personal data collection.</li>
-              <li><strong>Zero Server Storage:</strong> No personal data is stored, tracked, or sold on any central server.</li>
-              <li><strong>PeerJS Multiplayer:</strong> Online Room Code matches connect peer-to-peer via temporary session codes. IP/connection metadata is used solely by WebRTC to keep the live match connected and is never logged by the game.</li>
-              <li><strong>Local Storage:</strong> Your browser stores only local preferences (disclaimer acceptance, mute setting, lighting preset, and local Room 6 win leaderboard).</li>
+              <li><strong>Local Storage:</strong> Stores only disclaimer acceptance, audio mute/volume, and control preferences.</li>
+              <li><strong>PeerJS Multiplayer:</strong> Temporary connection metadata is used solely to establish the live match and is never logged or stored.</li>
             </ul>
           </section>
           <section id="legal-sec-disclaimer">
             <h3>Disclaimer</h3>
-            <p>This game is a non-commercial, fan-made parody created by Anshu Shee for lighthearted entertainment among friends. Characters, props, hostel tropes, and exaggerated “Shakti” powers are fictionalized comedy with zero intent to depict or promote real-world violence, bullying, or harm.</p>
+            <p>All characters, exaggerated fighting moves, fictional 'Shakti' abilities, and meme sound effects are lighthearted parody created strictly for fun and friendly entertainment among friends. No real-world violence, harassment, or harm is intended or promoted.</p>
           </section>
           <section id="legal-sec-audio">
             <h3>Audio Credits</h3>
-            <p>Active combat sound effects are procedurally synthesized locally in real time via the Web Audio API (zero bundled MP3s). Any optional custom/meme audio clips added by a player or host are used strictly for non-commercial parody/entertainment; rights holders may contact the developer (Anshu Shee) for attribution or removal.</p>
+            <p>Combat sound effects are synthesized locally via the Web Audio API. Any meme/SFX snippets are used strictly for non-commercial parody; asset owners may contact the developer (Anshu Shee) for credit or removal.</p>
           </section>
         </div>
       </div>
