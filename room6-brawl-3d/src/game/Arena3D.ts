@@ -50,7 +50,10 @@ export class Arena3D {
     this.mainLight = new THREE.DirectionalLight(0xfff1dc, 1.28);
     this.mainLight.position.set(2.4, 6.4, 5.8);
     this.mainLight.castShadow = true;
-    this.mainLight.shadow.mapSize.set(1024, 1024);
+    const cores = navigator.hardwareConcurrency ?? 8;
+    const isLowRes = cores <= 4 || (window.matchMedia?.('(pointer: coarse)').matches ?? false);
+    const shSize = isLowRes ? 512 : 1024;
+    this.mainLight.shadow.mapSize.set(shSize, shSize);
     this.mainLight.shadow.camera.near = 1;
     this.mainLight.shadow.camera.far = 22;
     this.mainLight.shadow.camera.left = -8.5;

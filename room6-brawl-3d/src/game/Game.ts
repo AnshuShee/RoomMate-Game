@@ -46,6 +46,10 @@ export class Game {
 
   private mode: Mode = 'cpu-normal';
   private gfxSetting: GfxQuality = 'auto';
+  private autoLowTriggered = false;
+  private fpsSamples = 0;
+  private fpsAccumDt = 0;
+  private tabHidden = false;
   private p1Pick = 0;
   private p2Pick = 1;
   private selectingSlot: 1 | 2 = 1;
@@ -175,10 +179,19 @@ export class Game {
     // Run splash boot preload (1.2–1.8s minimum + real GLB caching)
     void this.runBootSequence();
 
-    window.addEventListener('resize', () => {
-      this.camera.aspect = window.innerWidth / window.innerHeight;
+    const syncViewport = () => {
+      const vw = window.visualViewport?.width ?? window.innerWidth;
+      const vh = window.visualViewport?.height ?? window.innerHeight;
+      this.camera.aspect = vw / Math.max(1, vh);
       this.camera.updateProjectionMatrix();
-      this.renderer.setSize(window.innerWidth, window.innerHeight);
+      this.renderer.setSize(vw, vh, false);
+    };
+    window.addEventListener('resize', syncViewport);
+    window.addEventListener('orientationchange', () => window.setTimeout(syncViewport, 120));
+    window.visualViewport?.addEventListener('resize', syncViewport);
+    document.addEventListener('visibilitychange', () => {
+      this.tabHidden = document.hidden;
+      if (!this.tabHidden) this.lastTime = performance.now();
     });
 
     requestAnimationFrame((t) => this.loop(t));
@@ -419,11 +432,23 @@ export class Game {
     this.showScreen('victory');
   }
 
+  private isLowEndDevice(): boolean {
+    const cores = navigator.hardwareConcurrency ?? 8;
+    const mem = (navigator as unknown as { deviceMemory?: number }).deviceMemory ?? 8;
+    return this.input.isTouchDevice || cores <= 4 || mem <= 4;
+  }
+
   private applyGraphics(q: GfxQuality): void {
     this.gfxSetting = q;
-    const isLow = q === 'low' || (q === 'auto' && this.input.isTouchDevice);
+    if (q !== 'auto') this.autoLowTriggered = false;
+    const isLow = q === 'low' || (q === 'auto' && (this.isLowEndDevice() || this.autoLowTriggered));
     this.renderer.shadowMap.enabled = !isLow;
-    this.renderer.setPixelRatio(isLow ? 1.0 : Math.min(window.devicePixelRatio, 2));
+    const targetDpr = isLow
+      ? 1.0
+      : q === 'high'
+      ? Math.min(window.devicePixelRatio, 2)
+      : Math.min(window.devicePixelRatio, 1.75);
+    this.renderer.setPixelRatio(targetDpr);
     this.arena.setLowGraphics(isLow);
     this.particles.lowGraphics = isLow;
     this.physics.setLowGraphics(isLow);
@@ -1467,9 +1492,29 @@ export class Game {
   }
 
   private loop(now: number): void {
+    if (this.tabHidden) {
+      this.lastTime = now;
+      requestAnimationFrame((t) => this.loop(t));
+      return;
+    }
     const rawDt = (now - this.lastTime) / 1000;
     this.lastTime = now;
     const dt = Math.min(Math.max(rawDt, 0), 0.05);
+
+    // Adaptive FPS scaler in AUTO mode: drops to low-graphics if sustained FPS dips below 38 fps
+    if (this.gfxSetting === 'auto' && !this.autoLowTriggered && this.screen === 'match' && !this.paused && rawDt > 0 && rawDt < 0.25) {
+      this.fpsSamples++;
+      this.fpsAccumDt += rawDt;
+      if (this.fpsSamples >= 90) {
+        const avgFps = this.fpsSamples / this.fpsAccumDt;
+        this.fpsSamples = 0;
+        this.fpsAccumDt = 0;
+        if (avgFps < 38) {
+          this.autoLowTriggered = true;
+          this.applyGraphics('auto');
+        }
+      }
+    }
 
     this.arena.update(dt);
     this.particles.update(dt);

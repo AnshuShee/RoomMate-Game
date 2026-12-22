@@ -121,7 +121,7 @@ export class PhysicsWorld {
     if (relV < 0) {
       const restitution = 0.04;
       const j = (-(1 + restitution) * relV) / invSum;
-      p1.vx -= sign * j * inv1;
+      p1.vx -= sign * j * inv1;23e41
       p2.vx += sign * j * inv2;
     }
   }

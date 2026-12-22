@@ -23,18 +23,32 @@ const gltfLoader = new GLTFLoader();
 // Fighters that have a real 3D GLB model inside public/models/<id>.glb (ALL 6/6 ROOMMATES COMPLETE!)
 const GLB_FIGHTERS = new Set<FighterId>(['souvik', 'atul', 'arjun', 'anshu', 'saptak', 'rakshit']);
 
+const isLowEndHardware = (): boolean => {
+  const cores = navigator.hardwareConcurrency ?? 8;
+  const mem = (navigator as unknown as { deviceMemory?: number }).deviceMemory ?? 8;
+  const coarse = window.matchMedia?.('(pointer: coarse)').matches ?? false;
+  return cores <= 4 || mem <= 4 || (coarse && Math.min(window.innerWidth, window.innerHeight) < 600);
+};
+
 export async function preloadAllFighters(
   onProgress?: (pct: number, label: string) => void
 ): Promise<void> {
-  const ids = Array.from(GLB_FIGHTERS);
-  let done = 0;
-  onProgress?.(8, 'Loading Room 6 Arena...');
-  for (const id of ids) {
-    await loadFighterModel(id);
-    done++;
-    const pct = Math.round(12 + (done / ids.length) * 80);
-    onProgress?.(pct, `Loaded ${id.toUpperCase()} 3D Rig (${done}/${ids.length})`);
-  }
+  const allIds = Array.from(GLB_FIGHTERS);
+  // Load default matchup (souvik + atul) first in parallel for fast boot on mobile/4G!
+  const priorityIds: FighterId[] = ['souvik', 'atul'];
+  const bgIds = allIds.filter((id) => !priorityIds.includes(id));
+
+  onProgress?.(10, 'Loading Arena & Core Fighters...');
+  await Promise.all(priorityIds.map((id) => loadFighterModel(id)));
+  onProgress?.(78, 'Core Fighters Ready!');
+
+  // Warm the remaining 4 fighters in light parallel pairs in the background (never blocks menu entry!)
+  void (async () => {
+    for (let i = 0; i < bgIds.length; i += 2) {
+      await Promise.all(bgIds.slice(i, i + 2).map((id) => loadFighterModel(id)));
+    }
+  })();
+
   onProgress?.(100, 'Ready to Brawl!');
 }
 
@@ -62,12 +76,15 @@ function normalizeFighterMaterials(root: THREE.Group): void {
     for (const m of mats) {
       if (!(m instanceof THREE.MeshStandardMaterial)) continue;
       m.side = THREE.DoubleSide;
+      const lowEnd = isLowEndHardware();
       if (m.map) {
         m.map.colorSpace = THREE.SRGBColorSpace;
+        m.map.anisotropy = lowEnd ? 2 : 8;
         m.map.needsUpdate = true;
       }
       if (m.emissiveMap) {
         m.emissiveMap.colorSpace = THREE.SRGBColorSpace;
+        m.emissiveMap.anisotropy = lowEnd ? 2 : 8;
         m.emissiveMap.needsUpdate = true;
       }
       m.envMapIntensity = 0.22;
